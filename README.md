@@ -12,10 +12,10 @@ where the implementation differs from it.
 | Vendor       | Fonsie Audio                                               |
 | CLAP id      | `ch.fonsie.double-slit`                                    |
 | Features     | `instrument`, `synthesizer`, `stereo`                      |
-| Parameters   | 103, grouped by module, natural ranges in the host         |
+| Parameters   | 104, grouped by module, natural ranges in the host         |
 | GUI          | egui, 1400 × 905 design surface, freely resizable (corner) |
 
-- Two wavetable oscillators (22 factory tables plus a custom slot), unison 1-16
+- Two wavetable oscillators (30 factory tables plus a custom slot), unison 1-16
   with detune, spread and blend, hard sync, FM/AM from osc A, noise, and a
   sub / noise oscillator C
 - Per-voice multimode filter: TPT SVF (LP/HP 12/24, BP, notch, peak), ladder,
@@ -23,6 +23,9 @@ where the implementation differs from it.
 - AMP and MOD envelopes with curve shaping, two LFOs (tempo sync, retrigger
   modes, drawable custom shape from patches)
 - 16-slot modulation matrix with drag-and-drop source chips
+- Poly, mono and legato voice modes with glide; sustain pedal
+- 72 factory presets, a third of them for electronic music (reese, neuro and
+  acid basses, hoover, rave stab, pumping pads, kick, hat, riser)
 - FX chain: distortion → chorus → delay → reverb
 - 1×/2×/4× oversampling of oscillators and filter, mip-mapped tables
 
@@ -105,6 +108,11 @@ section with the output scope and the performance modulation sources.
   release time; a dot follows the newest voice. The LFO has its trigger mode and
   shape as lists beside the graph and HZ / BPM below it (the unused one of RATE
   and DIVISION is dimmed).
+- MASTER: VOICE MODE picks how notes share the voices. POLY plays chords. MONO
+  plays the newest key and returns to the one before when it is released; every
+  note starts afresh and GLIDE always applies. LEGATO does the same, but
+  overlapping notes keep the envelopes running and only they glide, for 303
+  slides and 808 basses.
 - Modulation: drag a source chip or handle (MATRIX palette, the envelope and LFO
   tabs, the SOURCES strip) onto any modulatable control; an amount scale opens
   with the pointer on +50 %, and a click on it adds the row (a click outside
@@ -136,7 +144,8 @@ src/dsp/      engine: DSP + state, no nih-plug dependency
   filters     SVF multimode, ladder, comb, formant; fx: distortion, chorus, delay, reverb
   mod_matrix  16 rows, stable string IDs, lock-free snapshot for the audio thread
   shared      SynthShared: matrix, tables, LFO shapes, GUI feedback atomics
-  state       versioned JSON patches; presets: 48 factory patches
+  state       versioned JSON patches; presets: 72 factory patches
+  held_notes  keys that are down, for the mono and legato modes
   library     user presets: patch files in one folder, merging import
 src/params.rs host parameters generated from dsp/params.rs
 src/lib.rs    plugin: events, block loop, background table loading, state
@@ -172,6 +181,12 @@ builds.
 - **Presets** are a browser in the header: nih-plug has no host program list.
 - **Voice info:** no CLAP `voice_info` extension (nih-plug only offers it
   together with polyphonic modulation).
+- **Voices:** a new note takes the oldest voice that is already released, and
+  only without one the oldest held voice (SPEC 3.1: always the oldest), so a
+  long release does not cost a held bass note. MONO and LEGATO are additions.
+- **MOD ENV velocity** (`envMod.velAmount`) had a knob but no effect until the
+  voice modes came. Projects and patches from before load with it at 0, so they
+  sound as they did.
 - **Patch format** is unchanged JSON, so opus-serum patches load; saved patches
   carry `"product": "double-slit"`.
 - **WT position** blends the two neighbouring frames (as Serum does) instead

@@ -660,7 +660,7 @@ pub fn sample_curve(rect: Rect, cycles: f32, f: impl Fn(f32) -> f32) -> Vec<Pos2
 pub fn lfo_shape(index: usize, ph: f32) -> f32 {
     match index {
         0 => (ph * TAU).sin(),
-        1 => 1.0 - 4.0 * (ph - 0.5).abs(),
+        1 => 4.0 * (ph - 0.5).abs() - 1.0,
         2 => 2.0 * ph - 1.0,
         3 => 1.0 - 2.0 * ph,
         4 => {

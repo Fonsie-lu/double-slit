@@ -7,6 +7,7 @@ pub mod envelope;
 pub mod fft;
 pub mod filters;
 pub mod fx;
+pub mod held_notes;
 pub mod lfo;
 pub mod library;
 pub mod mod_matrix;

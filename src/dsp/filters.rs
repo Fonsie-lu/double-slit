@@ -40,11 +40,15 @@ impl Svf {
         self.ic2 = 0.0;
     }
 
+    /// Damping for a resonance: 2 is flat, a small value means a strong peak.
+    fn damping(resonance: f32) -> f32 {
+        2.0 - 1.94 * clamp01(resonance)
+    }
+
     pub fn set_coefficients(&mut self, cutoff_hz: f32, resonance: f32, sample_rate: f32) {
         let fc = cutoff_hz.clamp(10.0, sample_rate * 0.48);
         self.g = (PI * fc / sample_rate).tan();
-        // k = 2 is flat, a small k means strong resonance.
-        self.k = 2.0 - 1.94 * clamp01(resonance);
+        self.k = Self::damping(resonance);
         self.a1 = 1.0 / (1.0 + self.g * (self.g + self.k));
         self.a2 = self.g * self.a1;
         self.a3 = self.g * self.a2;
@@ -95,7 +99,11 @@ impl Ladder {
         let fc = cutoff_hz.clamp(10.0, sample_rate * 0.45);
         let wc = TWO_PI * fc / sample_rate;
         self.g = 1.0 - (-wc).exp();
-        self.feedback = 4.0 * clamp01(resonance) * 0.95;
+        self.feedback = Self::feedback(resonance);
+    }
+
+    fn feedback(resonance: f32) -> f32 {
+        4.0 * clamp01(resonance) * 0.95
     }
 
     #[inline(always)]
@@ -150,11 +158,16 @@ impl Comb {
 
     pub fn reset(&mut self) {
         self.buffer.fill(0.0);
+        self.write_pos = 0;
     }
 
     pub fn set_coefficients(&mut self, cutoff_hz: f32, resonance: f32, negative: bool) {
         self.delay_samples = (self.sr / cutoff_hz.max(20.0)).clamp(2.0, (self.max_delay as f32 - 2.0).max(2.0));
-        self.fb = clamp01(resonance) * 0.97 * if negative { -1.0 } else { 1.0 };
+        self.fb = Self::feedback(resonance, negative);
+    }
+
+    fn feedback(resonance: f32, negative: bool) -> f32 {
+        clamp01(resonance) * 0.97 * if negative { -1.0 } else { 1.0 }
     }
 
     #[inline(always)]
@@ -231,13 +244,26 @@ impl Formant {
         }
     }
 
-    pub fn set_coefficients(&mut self, cutoff_hz: f32, resonance: f32, vowel: f32, sample_rate: f32) {
+    /// Level of the summed bands.
+    const GAIN: f32 = 1.6;
+
+    /// Centre frequency and gain of band `i`.
+    fn band(i: usize, cutoff_hz: f32, vowel: f32) -> (f32, f32) {
         let shift = (cutoff_hz / 1000.0).clamp(0.15, 4.0);
         let (v0, v1, t) = vowel_pos(vowel);
+        (lerp(VOWEL_F[v0][i], VOWEL_F[v1][i], t) * shift, lerp(VOWEL_G[v0][i], VOWEL_G[v1][i], t))
+    }
+
+    /// Resonance of the bands for the RESONANCE parameter.
+    fn band_resonance(resonance: f32) -> f32 {
+        (0.55 + 0.4 * clamp01(resonance)).clamp(0.0, 0.98)
+    }
+
+    pub fn set_coefficients(&mut self, cutoff_hz: f32, resonance: f32, vowel: f32, sample_rate: f32) {
         for i in 0..3 {
-            let f = lerp(VOWEL_F[v0][i], VOWEL_F[v1][i], t) * shift;
-            self.gains[i] = lerp(VOWEL_G[v0][i], VOWEL_G[v1][i], t);
-            self.bands[i].set_coefficients(f, (0.55 + 0.4 * clamp01(resonance)).clamp(0.0, 0.98), sample_rate);
+            let (f, gain) = Self::band(i, cutoff_hz, vowel);
+            self.gains[i] = gain;
+            self.bands[i].set_coefficients(f, Self::band_resonance(resonance), sample_rate);
         }
     }
 
@@ -247,7 +273,7 @@ impl Formant {
         for (band, gain) in self.bands.iter_mut().zip(self.gains.iter()) {
             out += gain * band.process_bp(x);
         }
-        out * 1.6
+        out * Self::GAIN
     }
 }
 
@@ -362,9 +388,7 @@ impl MultiFilter {
         self.drive_gain = db_to_gain(clamp01(drive) * 24.0);
         self.makeup = 1.0 / self.drive_gain.sqrt();
         self.wet = clamp01(mix);
-        // Resonance raises the peak gain a lot; trim the input so a fully
-        // resonant filter stays in a usable range instead of clipping the VCA.
-        self.res_comp = 1.0 / (1.0 + 3.0 * res * res);
+        self.res_comp = Self::resonance_trim(res);
 
         for ch in self.channels.iter_mut() {
             match filter_type {
@@ -381,6 +405,12 @@ impl MultiFilter {
                 }
             }
         }
+    }
+
+    /// Resonance raises the peak gain a lot; the input is trimmed so a fully
+    /// resonant filter stays in a usable range instead of clipping the VCA.
+    fn resonance_trim(resonance: f32) -> f32 {
+        1.0 / (1.0 + 3.0 * resonance * resonance)
     }
 
     /// Processes one stereo frame in place.
@@ -421,49 +451,69 @@ impl MultiFilter {
         lerp(x, out, self.wet)
     }
 
-    /// Magnitude response for the GUI curve (analog prototype, display only).
-    pub fn magnitude_response(filter_type: FilterType, cutoff_hz: f32, resonance: f32, freq_hz: f32, vowel: f32) -> f32 {
+    /// Magnitude of the filter at `freq_hz` for the GUI curve: the analog
+    /// prototype of each type with the DSP's own damping, feedback and
+    /// resonance trim, blended with the dry signal by `mix`. Drive is left
+    /// out, it is not linear.
+    pub fn magnitude_response(filter_type: FilterType, cutoff_hz: f32, resonance: f32, freq_hz: f32, vowel: f32, mix: f32) -> f32 {
         let fc = cutoff_hz.max(10.0);
-        let w = freq_hz.max(1.0) / fc;
-        let q = (0.5 + 9.5 * clamp01(resonance)).max(0.5);
-        let w2 = w * w;
-        let denom = ((1.0 - w2) * (1.0 - w2) + (w / q) * (w / q)).sqrt();
-
-        match filter_type {
-            FilterType::Lp12 => 1.0 / denom,
-            FilterType::Lp24 => 1.0 / (denom * denom),
-            FilterType::Hp12 => w2 / denom,
-            FilterType::Hp24 => (w2 * w2) / (denom * denom),
-            FilterType::Bp12 => (w / q) / denom,
-            FilterType::Notch => (1.0 - w2).abs() / denom,
-            FilterType::Peak => (1.0 - w2 - w2).abs() / denom,
+        let res = clamp01(resonance);
+        let freq = freq_hz.max(1.0);
+        let w = freq / fc;
+        // s = jw. The two-pole denominator s^2 + k s + 1 at `w`.
+        let two_pole = |w: f32, k: f32| Complex(1.0 - w * w, k * w);
+        let k = Svf::damping(res);
+        let wet = match filter_type {
+            FilterType::Lp12 => Complex(1.0, 0.0) / two_pole(w, k),
+            FilterType::Lp24 => Complex(1.0, 0.0) / two_pole(w, k) / two_pole(w, Svf::damping(0.0)),
+            FilterType::Hp12 => Complex(-w * w, 0.0) / two_pole(w, k),
+            FilterType::Hp24 => Complex(w * w * w * w, 0.0) / two_pole(w, k) / two_pole(w, Svf::damping(0.0)),
+            FilterType::Bp12 => Complex(0.0, w) / two_pole(w, k),
+            FilterType::Notch => Complex(1.0 - w * w, 0.0) / two_pole(w, k),
+            FilterType::Peak => Complex(1.0 + w * w, 0.0) / two_pole(w, k),
             FilterType::LadderLp => {
-                let lp1 = 1.0 / (1.0 + w2).sqrt();
-                let four_pole = lp1 * lp1 * lp1 * lp1;
-                let k = 4.0 * clamp01(resonance) * 0.95;
-                // Closed-loop magnitude of the 4-pole loop with feedback k.
-                four_pole / (1.0 + k * four_pole * if w < 1.0 { -1.0 } else { 1.0 }).abs().max(0.05)
+                // Four one-poles inside a feedback loop: 1 / ((1 + s)^4 + k).
+                let pole2 = Complex(1.0 - w * w, 2.0 * w);
+                let pole4 = pole2 * pole2;
+                Complex(1.0, 0.0) / Complex(pole4.0 + Ladder::feedback(res), pole4.1)
             }
             FilterType::CombPos | FilterType::CombNeg => {
-                let phase = PI * freq_hz / fc;
-                let fb = clamp01(resonance) * 0.97 * if filter_type == FilterType::CombNeg { -1.0 } else { 1.0 };
-                let re = 1.0 + fb * (2.0 * phase).cos();
-                let im = fb * (2.0 * phase).sin();
-                0.5 * (re * re + im * im).sqrt()
+                let fb = Comb::feedback(res, filter_type == FilterType::CombNeg);
+                let phase = TWO_PI * w;
+                Complex(0.5, 0.0) / Complex(1.0 - fb * phase.cos(), fb * phase.sin())
             }
             FilterType::Formant => {
-                let shift = (fc / 1000.0).clamp(0.15, 4.0);
-                let (v0, v1, blend) = vowel_pos(vowel);
-                let mut mag = 0.0;
-                for i in 0..3 {
-                    let centre = lerp(VOWEL_F[v0][i], VOWEL_F[v1][i], blend) * shift;
-                    let bw = centre / (2.0 + 6.0 * clamp01(resonance));
-                    let d = (freq_hz - centre) / bw.max(10.0);
-                    mag += lerp(VOWEL_G[v0][i], VOWEL_G[v1][i], blend) / (1.0 + d * d).sqrt();
-                }
-                mag
+                let k = Svf::damping(Formant::band_resonance(res));
+                (0..3).fold(Complex(0.0, 0.0), |sum, i| {
+                    let (centre, gain) = Formant::band(i, fc, vowel);
+                    let w = freq / centre;
+                    let band = Complex(0.0, w * gain * Formant::GAIN) / two_pole(w, k);
+                    Complex(sum.0 + band.0, sum.1 + band.1)
+                })
             }
-        }
+        };
+        let trim = Self::resonance_trim(res) * clamp01(mix);
+        let (re, im) = (1.0 - clamp01(mix) + wet.0 * trim, wet.1 * trim);
+        (re * re + im * im).sqrt()
+    }
+}
+
+/// Just enough complex arithmetic for [`MultiFilter::magnitude_response`].
+#[derive(Clone, Copy)]
+struct Complex(f32, f32);
+
+impl std::ops::Mul for Complex {
+    type Output = Complex;
+    fn mul(self, o: Complex) -> Complex {
+        Complex(self.0 * o.0 - self.1 * o.1, self.0 * o.1 + self.1 * o.0)
+    }
+}
+
+impl std::ops::Div for Complex {
+    type Output = Complex;
+    fn div(self, o: Complex) -> Complex {
+        let d = (o.0 * o.0 + o.1 * o.1).max(1.0e-12);
+        Complex((self.0 * o.0 + self.1 * o.1) / d, (self.1 * o.0 - self.0 * o.1) / d)
     }
 }
 
@@ -567,7 +617,7 @@ mod tests {
 
     #[test]
     fn magnitude_response_shapes_match_types() {
-        let m = MultiFilter::magnitude_response;
+        let m = |t, fc, res, hz, vowel| MultiFilter::magnitude_response(t, fc, res, hz, vowel, 1.0);
         assert!(m(FilterType::Lp24, 1000.0, 0.1, 100.0, 0.0) > m(FilterType::Lp24, 1000.0, 0.1, 8000.0, 0.0));
         assert!(m(FilterType::Hp24, 1000.0, 0.1, 100.0, 0.0) < m(FilterType::Hp24, 1000.0, 0.1, 8000.0, 0.0));
         assert!(m(FilterType::Bp12, 1000.0, 0.1, 1000.0, 0.0) > m(FilterType::Bp12, 1000.0, 0.1, 100.0, 0.0));
@@ -581,7 +631,7 @@ mod tests {
 
     #[test]
     fn magnitude_lowpass_attenuates_and_resonance_peaks_near_cutoff() {
-        let m = MultiFilter::magnitude_response;
+        let m = |t, fc, res, hz, vowel| MultiFilter::magnitude_response(t, fc, res, hz, vowel, 1.0);
         for t in [FilterType::Lp12, FilterType::Lp24, FilterType::LadderLp] {
             assert!(m(t, 1000.0, 0.0, 10_000.0, 0.0) < 0.1 * m(t, 1000.0, 0.0, 50.0, 0.0), "{t:?}");
         }
@@ -604,6 +654,42 @@ mod tests {
             filter.set_sample_rate(rate);
             filter.set_params(FilterType::CombPos, 80.0, 0.95, 0.5, 1.0, 0.0);
             assert!(run_noise(&mut filter, 8000, 1.0).is_finite(), "{rate}");
+        }
+    }
+
+    /// The curve on the FILTER tab is what the filter does: it is compared
+    /// with the measured level of sines through the DSP, for every type, a
+    /// mild and a strong resonance, and a partly dry mix.
+    #[test]
+    fn magnitude_response_matches_the_filter() {
+        const RATE: f32 = 192_000.0;
+        for t in FilterType::ALL {
+            for (res, mix) in [(0.2, 1.0), (0.7, 1.0), (0.5, 0.6)] {
+                for freq in [100.0, 400.0, 800.0, 1000.0, 1300.0, 2500.0, 5000.0] {
+                    let mut filter = MultiFilter::default();
+                    filter.prepare(RATE as f64);
+                    filter.set_params(t, 1000.0, res, 0.0, mix, 0.3);
+                    // Quiet, so the ladder's saturation stays out of it.
+                    let (mut re, mut im) = (0.0_f64, 0.0_f64);
+                    let settle = 96_000;
+                    let measure = 96_000;
+                    for i in 0..settle + measure {
+                        let w = std::f64::consts::TAU * freq as f64 * i as f64 / RATE as f64;
+                        let (mut l, mut r) = (0.01 * w.sin() as f32, 0.0);
+                        filter.process(&mut l, &mut r);
+                        if i >= settle {
+                            re += l as f64 * w.sin();
+                            im += l as f64 * w.cos();
+                        }
+                    }
+                    let measured = 20.0 * ((re * re + im * im).sqrt() * 2.0 / measure as f64 / 0.01).log10();
+                    let drawn = 20.0 * (MultiFilter::magnitude_response(t, 1000.0, res, freq, 0.3, mix) as f64).log10();
+                    // Below -45 dB both are off the bottom of the graph.
+                    if measured > -45.0 || drawn > -45.0 {
+                        assert!((measured - drawn).abs() < 1.5, "{t:?} res {res} {freq} Hz: {measured:.1} dB, drawn {drawn:.1} dB");
+                    }
+                }
+            }
         }
     }
 }

@@ -238,9 +238,10 @@ impl G<'_, '_> {
             let ph = (ph + offset).fract();
             match (&custom, shape) {
                 (Some(points), 6) if points.len() >= 2 => {
-                    let pos = ph * (points.len() - 1) as f32;
-                    let i = (pos as usize).min(points.len() - 2);
-                    points[i] + (points[i + 1] - points[i]) * (pos - i as f32)
+                    // As the engine reads it: the last point leads back to the first.
+                    let pos = ph * points.len() as f32;
+                    let i = (pos as usize).min(points.len() - 1);
+                    points[i] + (points[(i + 1) % points.len()] - points[i]) * (pos - i as f32)
                 }
                 _ => lfo_shape(shape, ph),
             }
@@ -334,12 +335,13 @@ impl G<'_, '_> {
         let cutoff = self.plain(cutoff_id);
         let res = self.plain(res_id);
         let vowel = self.plain(ParamId::FilterVowel);
+        let mix = self.plain(ParamId::FilterMix);
         let on = self.plain(ParamId::FilterOn) > 0.5;
         let trace = |cutoff: f32| -> Vec<Pos2> {
             (0..160)
                 .map(|i| {
                     let t = i as f32 / 159.0;
-                    let mag = if on { MultiFilter::magnitude_response(ft, cutoff, res, hz_of(t), vowel) } else { 1.0 };
+                    let mag = if on { MultiFilter::magnitude_response(ft, cutoff, res, hz_of(t), vowel, mix) } else { 1.0 };
                     let db = 20.0 * mag.max(1.0e-5).log10();
                     // +24 dB at the top for resonant peaks, -48 dB at the bottom.
                     let y = (1.0 - (db + 48.0) / 72.0).clamp(0.0, 1.0);

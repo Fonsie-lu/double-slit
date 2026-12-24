@@ -812,3 +812,23 @@ fn theme_selector_switches_and_all_themes_render() {
         assert_eq!(h.state.controls.len(), before);
     }
 }
+
+/// The LFO icons and graph show the shapes the engine plays.
+#[test]
+fn drawn_lfo_shapes_match_the_engine() {
+    use crate::dsp::lfo::Lfo;
+    use crate::dsp::params::LfoShape;
+    // S&H is random and Custom has its own points: both only get an icon.
+    for (i, shape) in LfoShape::ALL.into_iter().take(5).enumerate() {
+        let mut lfo = Lfo::default();
+        lfo.prepare(1000.0);
+        lfo.set_shape(shape);
+        lfo.set_rate(10.0);
+        for k in 0..100 {
+            // Between the samples of the square's edge both are right.
+            let played = lfo.next();
+            let drawn = widgets::lfo_shape(i, k as f32 / 100.0);
+            assert!((played - drawn).abs() < 0.01 || k == 50, "{shape:?} at {k} %: {played} drawn as {drawn}");
+        }
+    }
+}

@@ -124,6 +124,7 @@ impl Envelope {
     pub fn note_on(&mut self) {
         self.stage = Stage::Attack;
         self.stage_pos = 0.0;
+        self.level = 0.0;
         // Zero attack must land exactly on 1.0 before the first decay sample.
         if self.attack_time <= 0.0 {
             self.level = 1.0;

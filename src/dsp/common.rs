@@ -14,6 +14,9 @@ pub const MAX_VOICES: usize = 16;
 pub const MATRIX_SLOTS: usize = 16;
 /// Internal render chunk ceiling.
 pub const MAX_BLOCK: usize = 4096;
+/// Output samples the engine renders at a time; block-rate modulation is
+/// refreshed this often.
+pub const RENDER_CHUNK: usize = 32;
 
 #[inline(always)]
 pub fn clamp01(v: f32) -> f32 {

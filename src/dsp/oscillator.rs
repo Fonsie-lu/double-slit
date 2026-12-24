@@ -22,8 +22,9 @@ pub struct OscInput {
     pub pan_r: f32,
     /// Band-limit level for the current pitch.
     pub mip_level: usize,
-    /// Master wrapped this sample (hard sync from osc A).
-    pub sync_reset: bool,
+    /// Hard sync from osc A: set when the master wrapped this sample, to how
+    /// long ago that was in samples (0..1).
+    pub sync_age: Option<f32>,
     pub sync_ratio: f32,
 }
 
@@ -36,7 +37,7 @@ impl Default for OscInput {
             pan_l: 1.0,
             pan_r: 1.0,
             mip_level: 0,
-            sync_reset: false,
+            sync_age: None,
             sync_ratio: 1.0,
         }
     }
@@ -168,7 +169,8 @@ pub struct Oscillator {
 
     sync_mode: SyncMode,
     noise_mode: NoiseMode,
-    wrapped: bool,
+    /// See [`Self::wrap_age`].
+    wrap_age: Option<f32>,
     gains_valid: bool,
     display_frame: usize,
     pink: [f32; 3],
@@ -196,7 +198,7 @@ impl Default for Oscillator {
             widest_detune: 1.0,
             sync_mode: SyncMode::Off,
             noise_mode: NoiseMode::Off,
-            wrapped: false,
+            wrap_age: None,
             gains_valid: false,
             display_frame: 0,
             pink: [0.0; 3],
@@ -225,7 +227,7 @@ impl Oscillator {
         self.base_phase = [0.0; MAX_UNISON];
         self.read_phase = [0.0; MAX_UNISON];
         self.pink = [0.0; 3];
-        self.wrapped = false;
+        self.wrap_age = None;
     }
 
     pub fn set_sync_mode(&mut self, mode: SyncMode) {
@@ -240,9 +242,10 @@ impl Oscillator {
         self.rng.seed(s);
     }
 
-    /// True when unison voice 0 wrapped during the last `process()` call.
-    pub fn did_wrap(&self) -> bool {
-        self.wrapped
+    /// When unison voice 0 wrapped during the last `process()` call, how long
+    /// before the end of that sample it did (0..1 samples).
+    pub fn wrap_age(&self) -> Option<f32> {
+        self.wrap_age
     }
 
     /// Frame the oscillator last read, for the animated display.
@@ -348,7 +351,7 @@ impl Oscillator {
 
     #[inline(always)]
     fn process_frames<const MORPH: bool>(&mut self, input: &OscInput, frames: FrameData, frame: usize) -> StereoSample {
-        self.wrapped = false;
+        self.wrap_age = None;
         let FrameData { data, next, morph } = frames;
         if data.is_empty() {
             return StereoSample::default();
@@ -407,7 +410,7 @@ impl Oscillator {
                     // max_step keeps the sum below 2.
                     phase -= 1.0;
                     if i == 0 {
-                        self.wrapped = true;
+                        self.wrap_age = Some(phase / (step * ratios[0]));
                     }
                 }
                 *phase_slot = phase;
@@ -427,12 +430,12 @@ impl Oscillator {
                 let read_inc = inc * ratio;
 
                 self.base_phase[i] += inc;
-                let mut voice_wrapped = false;
+                let mut own_wrap = None;
                 if self.base_phase[i] >= 1.0 {
                     self.base_phase[i] -= 1.0;
-                    voice_wrapped = true;
+                    own_wrap = Some(self.base_phase[i] / inc);
                     if i == 0 {
-                        self.wrapped = true;
+                        self.wrap_age = own_wrap;
                     }
                 }
 
@@ -441,10 +444,13 @@ impl Oscillator {
                     self.read_phase[i] -= self.read_phase[i].floor();
                 }
 
-                if (self.sync_mode == SyncMode::SelfSync && voice_wrapped)
-                    || (self.sync_mode == SyncMode::ToOscA && input.sync_reset)
-                {
-                    self.read_phase[i] = 0.0;
+                // The master wraps between two samples, so the slave has already
+                // run for a fraction of one. Restarting at 0 instead rounded
+                // every period to the sample grid, which is audible as noise.
+                let master_wrap = if self.sync_mode == SyncMode::SelfSync { own_wrap } else { input.sync_age };
+                if let Some(age) = master_wrap {
+                    let restarted = age * read_inc;
+                    self.read_phase[i] = restarted - restarted.floor();
                 }
 
                 let mut phase = self.read_phase[i] + input.phase_mod;
@@ -520,7 +526,7 @@ impl Oscillator {
             phase = _mm256_sub_ps(phase, _mm256_and_ps(wrap, one));
             _mm256_storeu_ps(self.read_phase.as_mut_ptr().add(o), phase);
             if block == 0 && (_mm256_movemask_ps(wrap) & 1) != 0 {
-                self.wrapped = true;
+                self.wrap_age = Some(self.read_phase[0] / (step * self.detune_ratio[0]));
             }
             if pm_active {
                 phase = _mm256_add_ps(phase, pm_v);
@@ -671,5 +677,27 @@ mod tests {
             (0..64).map(|_| osc.process(&OscInput::default(), FrameData::single(data), 0).mono).collect::<Vec<_>>()
         };
         assert_eq!(run(), run());
+    }
+
+    /// Self sync restarts the wave where the master really wrapped, between
+    /// two samples: the output is the table read at the master phase times
+    /// the ratio. Restarting on the sample grid jittered every period, a
+    /// noise floor under each synced note.
+    #[test]
+    fn hard_sync_restarts_between_samples() {
+        let table = Wavetable::make_factory(0);
+        let data = table.frame_pointer(0, 0);
+        let (inc, ratio) = (0.012_37_f32, 2.6_f32);
+        let mut osc = Oscillator::default();
+        osc.prepare(48_000.0);
+        osc.set_sync_mode(SyncMode::SelfSync);
+        osc.start(PhaseMode::Reset, 0.0);
+        let input = OscInput { increment: inc, sync_ratio: ratio, ..Default::default() };
+        for k in 1..600 {
+            let out = osc.process(&input, FrameData::single(data), 0).mono;
+            let master = (k as f64 * inc as f64).fract() as f32;
+            let expected = Wavetable::read_frame(data, (master * ratio).fract());
+            assert!((out - expected).abs() < 0.01, "sample {k}: {out} vs {expected}");
+        }
     }
 }

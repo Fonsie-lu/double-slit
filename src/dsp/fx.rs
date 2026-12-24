@@ -1,7 +1,7 @@
 //! FX-lite (SPEC 3.6): distortion -> chorus -> delay -> reverb, fixed order,
 //! bypass per module. Runs at the host sample rate, after the voice mix.
 
-use super::common::{clamp01, db_to_gain, fast_sin01, lerp, soft_clip};
+use super::common::{clamp01, db_to_gain, fast_pow, fast_sin01, lerp, soft_clip};
 use super::params::{time_div_beats, LfoSync, ParamId, NUM_PARAMS};
 
 /// Simple fractional-delay line.
@@ -21,6 +21,7 @@ impl DelayLine {
 
     pub fn reset(&mut self) {
         self.buffer.fill(0.0);
+        self.write_pos = 0;
     }
 
     // The reverb alone runs a dozen of these per sample, so the wrap is a
@@ -45,17 +46,22 @@ impl DelayLine {
             return 0.0;
         }
         let d = delay_samples.clamp(1.0, size as f32 - 2.0);
-        let pos = self.write_pos as f32 - d + size as f32;
-        let mut i0 = pos as usize;
-        if i0 >= size {
-            i0 -= size;
+        let whole = d as usize;
+        self.tap(whole, d - whole as f32)
+    }
+
+    /// Reads `whole + frac` samples back. The two parts stay separate because
+    /// a position in a line of several seconds leaves an `f32` only a few
+    /// bits of fraction. `whole` must be from 1 to the length minus 2.
+    #[inline(always)]
+    fn tap(&self, whole: usize, frac: f32) -> f32 {
+        let size = self.buffer.len();
+        let mut newer = self.write_pos + size - whole;
+        if newer >= size {
+            newer -= size;
         }
-        let mut i1 = i0 + 1;
-        if i1 >= size {
-            i1 = 0;
-        }
-        let frac = pos - pos.floor();
-        lerp(self.buffer[i0], self.buffer[i1], frac)
+        let older = if newer == 0 { size - 1 } else { newer - 1 };
+        lerp(self.buffer[newer], self.buffer[older], frac)
     }
 }
 
@@ -63,20 +69,20 @@ impl DelayLine {
 #[derive(Clone, Debug)]
 pub struct DampedComb {
     line: DelayLine,
-    length: f32,
+    length: usize,
     store: f32,
 }
 
 impl Default for DampedComb {
     fn default() -> Self {
-        Self { line: DelayLine::default(), length: 100.0, store: 0.0 }
+        Self { line: DelayLine::default(), length: 1, store: 0.0 }
     }
 }
 
 impl DampedComb {
     pub fn prepare(&mut self, samples: usize) {
-        self.line.prepare(samples + 4);
-        self.length = samples as f32;
+        self.length = samples.max(1);
+        self.line.prepare(self.length + 4);
     }
 
     pub fn reset(&mut self) {
@@ -86,7 +92,7 @@ impl DampedComb {
 
     #[inline(always)]
     pub fn process(&mut self, x: f32, feedback: f32, damp: f32) -> f32 {
-        let out = self.line.read(self.length);
+        let out = self.line.tap(self.length, 0.0);
         self.store = out * (1.0 - damp) + self.store * damp;
         self.line.write(x + self.store * feedback);
         out
@@ -96,19 +102,19 @@ impl DampedComb {
 #[derive(Clone, Debug)]
 pub struct Allpass {
     line: DelayLine,
-    length: f32,
+    length: usize,
 }
 
 impl Default for Allpass {
     fn default() -> Self {
-        Self { line: DelayLine::default(), length: 100.0 }
+        Self { line: DelayLine::default(), length: 1 }
     }
 }
 
 impl Allpass {
     pub fn prepare(&mut self, samples: usize) {
-        self.line.prepare(samples + 4);
-        self.length = samples as f32;
+        self.length = samples.max(1);
+        self.line.prepare(self.length + 4);
     }
 
     pub fn reset(&mut self) {
@@ -117,7 +123,7 @@ impl Allpass {
 
     #[inline(always)]
     pub fn process(&mut self, x: f32, gain: f32) -> f32 {
-        let delayed = self.line.read(self.length);
+        let delayed = self.line.tap(self.length, 0.0);
         let out = -x + delayed;
         self.line.write(x + delayed * gain);
         out
@@ -127,92 +133,120 @@ impl Allpass {
 /// Mutually prime comb / allpass lengths (Freeverb heritage), scaled by sample rate.
 const COMB_BASE: [usize; 4] = [1557, 1617, 1491, 1422];
 const ALLPASS_BASE: [usize; 2] = [556, 441];
-const MAX_DELAY_SECONDS: f32 = 2.1;
+/// A synced 1/1 fits down to 40 bpm; anything longer is halved until it does.
+const MAX_DELAY_SECONDS: f32 = 6.0;
 const MAX_CHORUS_MS: f32 = 30.0;
+/// Time constants of the parameter smoothing. Delay times get longer: the read
+/// position moves like a tape head, and 5 ms would squeal.
+const SMOOTH_SECONDS: f32 = 0.005;
+const TIME_SMOOTH_SECONDS: f32 = 0.06;
+/// Rate at which the tone and damping coefficients are quoted.
+const TONE_RATE: f32 = 48_000.0;
 
-#[derive(Clone, Debug)]
-pub struct FxChain {
-    sr: f32,
-
-    // Distortion
-    dist_on: bool,
-    dist_drive: f32,
-    dist_tone: f32,
-    dist_mix: f32,
-    dist_lp_l: f32,
-    dist_lp_r: f32,
-
-    // Chorus
-    chorus_on: bool,
-    chorus_rate: f32,
-    chorus_depth: f32,
-    chorus_mix: f32,
-    chorus_phase: f32,
-    chorus_l: DelayLine,
-    chorus_r: DelayLine,
-
-    // Delay
-    delay_on: bool,
-    ping_pong: bool,
-    delay_samples: f32,
-    delay_feedback: f32,
-    delay_tone: f32,
-    delay_mix: f32,
-    delay_lp_l: f32,
-    delay_lp_r: f32,
-    delay_l: DelayLine,
-    delay_r: DelayLine,
-
-    // Reverb
-    rev_on: bool,
-    rev_size: f32,
-    rev_damp: f32,
-    rev_mix: f32,
-    rev_pre_delay_samples: f32,
-    combs: [[DampedComb; 4]; 2],
-    allpasses: [[Allpass; 2]; 2],
-    pre_delay_l: DelayLine,
-    pre_delay_r: DelayLine,
+/// One-pole step for a time constant.
+fn smoothing_step(sample_rate: f32, seconds: f32) -> f32 {
+    1.0 - (-1.0 / (sample_rate * seconds)).exp()
 }
 
-impl Default for FxChain {
-    fn default() -> Self {
-        Self {
-            sr: 48_000.0,
-            dist_on: false,
-            dist_drive: 0.0,
-            dist_tone: 0.5,
-            dist_mix: 1.0,
-            dist_lp_l: 0.0,
-            dist_lp_r: 0.0,
-            chorus_on: false,
-            chorus_rate: 0.6,
-            chorus_depth: 0.4,
-            chorus_mix: 0.5,
-            chorus_phase: 0.0,
-            chorus_l: DelayLine::default(),
-            chorus_r: DelayLine::default(),
-            delay_on: false,
-            ping_pong: false,
-            delay_samples: 10_000.0,
-            delay_feedback: 0.35,
-            delay_tone: 0.5,
-            delay_mix: 0.3,
-            delay_lp_l: 0.0,
-            delay_lp_r: 0.0,
-            delay_l: DelayLine::default(),
-            delay_r: DelayLine::default(),
-            rev_on: false,
-            rev_size: 0.5,
-            rev_damp: 0.4,
-            rev_mix: 0.25,
-            rev_pre_delay_samples: 480.0,
-            combs: Default::default(),
-            allpasses: Default::default(),
-            pre_delay_l: DelayLine::default(),
-            pre_delay_r: DelayLine::default(),
+/// A value that follows its target sample by sample. Parameters arrive once
+/// per 32-sample chunk; stepping there is audible as zipper noise.
+#[derive(Clone, Copy, Debug, Default)]
+struct Smoothed {
+    now: f32,
+    target: f32,
+}
+
+impl Smoothed {
+    #[inline(always)]
+    fn next(&mut self, step: f32) -> f32 {
+        self.now += step * (self.target - self.now);
+        self.now
+    }
+
+    fn snap(&mut self) {
+        self.now = self.target;
+    }
+}
+
+/// Power switch and mix of one module. Switching fades the mix, so it does
+/// not click, and the module keeps running until it has faded out.
+#[derive(Clone, Copy, Debug, Default)]
+struct Power {
+    on: bool,
+    running: bool,
+    mix: Smoothed,
+}
+
+impl Power {
+    /// Returns true when the module starts from a standstill: it then has to
+    /// drop what its delay lines still hold from the last time.
+    fn set(&mut self, on: bool, mix: f32) -> bool {
+        let starts = on && !self.running;
+        self.on = on;
+        self.running |= on;
+        self.mix.target = if on { mix } else { 0.0 };
+        starts
+    }
+
+    /// Jumps to the end of the fade.
+    fn snap(&mut self) {
+        self.mix.snap();
+        self.running = self.on;
+    }
+
+    /// Called after each block: stops a module that has faded out.
+    fn settle(&mut self) {
+        if !self.on && self.mix.now < 1.0e-4 {
+            self.snap();
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FxChain {
+    sr: f32,
+    smooth_step: f32,
+    time_step: f64,
+    /// False until the first parameters arrive: those apply at once.
+    primed: bool,
+
+    // Distortion
+    dist: Power,
+    dist_gain: Smoothed,
+    dist_makeup: Smoothed,
+    dist_lp_coeff: Smoothed,
+    dist_lp: [f32; 2],
+
+    // Chorus
+    chorus: Power,
+    chorus_inc: f32,
+    chorus_depth: Smoothed,
+    chorus_phase: f32,
+    chorus_lines: [DelayLine; 2],
+
+    // Delay
+    delay: Power,
+    ping_pong: bool,
+    /// Read position in samples and where it is heading.
+    delay_pos: f64,
+    delay_target: f64,
+    /// Samples written since the delay was last started. Reading further back
+    /// gives silence, which spares the audio thread from clearing megabytes.
+    delay_filled: usize,
+    delay_feedback: Smoothed,
+    delay_lp_coeff: Smoothed,
+    delay_lp: [f32; 2],
+    delay_lines: [DelayLine; 2],
+
+    // Reverb
+    rev: Power,
+    rev_size: f32,
+    rev_feedback: Smoothed,
+    rev_damp: Smoothed,
+    rev_pre_delay: Smoothed,
+    combs: [[DampedComb; 4]; 2],
+    allpasses: [[Allpass; 2]; 2],
+    pre_delays: [DelayLine; 2],
 }
 
 impl FxChain {
@@ -220,19 +254,14 @@ impl FxChain {
     pub fn prepare(&mut self, sample_rate: f64) {
         self.sr = sample_rate as f32;
         let sr = self.sr;
+        self.smooth_step = smoothing_step(sr, SMOOTH_SECONDS);
+        self.time_step = smoothing_step(sr, TIME_SMOOTH_SECONDS) as f64;
         let scale = sr / 44_100.0;
 
-        let chorus = (sr * MAX_CHORUS_MS * 0.001) as usize + 8;
-        self.chorus_l.prepare(chorus);
-        self.chorus_r.prepare(chorus);
-        let delay = (sr * MAX_DELAY_SECONDS) as usize + 8;
-        self.delay_l.prepare(delay);
-        self.delay_r.prepare(delay);
-        let pre = (sr * 0.25) as usize + 8;
-        self.pre_delay_l.prepare(pre);
-        self.pre_delay_r.prepare(pre);
-
         for ch in 0..2 {
+            self.chorus_lines[ch].prepare((sr * MAX_CHORUS_MS * 0.001) as usize + 8);
+            self.delay_lines[ch].prepare((sr * MAX_DELAY_SECONDS) as usize + 8);
+            self.pre_delays[ch].prepare((sr * 0.25) as usize + 8);
             for (i, comb) in self.combs[ch].iter_mut().enumerate() {
                 comb.prepare(((COMB_BASE[i] + ch * 23) as f32 * scale) as usize);
             }
@@ -244,24 +273,47 @@ impl FxChain {
     }
 
     pub fn reset(&mut self) {
-        self.dist_lp_l = 0.0;
-        self.dist_lp_r = 0.0;
-        self.delay_lp_l = 0.0;
-        self.delay_lp_r = 0.0;
+        self.primed = false;
+        self.dist_lp = [0.0; 2];
+        self.clear_chorus();
+        self.clear_delay();
+        for line in &mut self.delay_lines {
+            line.reset();
+        }
+        self.clear_reverb();
+    }
+
+    fn clear_chorus(&mut self) {
         self.chorus_phase = 0.0;
-        self.chorus_l.reset();
-        self.chorus_r.reset();
-        self.delay_l.reset();
-        self.delay_r.reset();
-        self.pre_delay_l.reset();
-        self.pre_delay_r.reset();
-        for ch in 0..2 {
-            for c in self.combs[ch].iter_mut() {
-                c.reset();
-            }
-            for a in self.allpasses[ch].iter_mut() {
-                a.reset();
-            }
+        for line in &mut self.chorus_lines {
+            line.reset();
+        }
+    }
+
+    fn clear_delay(&mut self) {
+        self.delay_filled = 0;
+        self.delay_lp = [0.0; 2];
+    }
+
+    fn clear_reverb(&mut self) {
+        for line in &mut self.pre_delays {
+            line.reset();
+        }
+        for comb in self.combs.iter_mut().flatten() {
+            comb.reset();
+        }
+        for allpass in self.allpasses.iter_mut().flatten() {
+            allpass.reset();
+        }
+    }
+
+    /// A one-pole's memory per sample at [`TONE_RATE`], converted so the
+    /// filter keeps its frequency at the actual rate.
+    fn pole_at_rate(&self, pole: f32) -> f32 {
+        if self.sr == TONE_RATE {
+            pole
+        } else {
+            fast_pow(pole, TONE_RATE / self.sr)
         }
     }
 
@@ -275,136 +327,199 @@ impl FxChain {
         };
         let on = |id: ParamId| params[id.index()] > 0.5;
 
-        self.dist_on = on(ParamId::FxDistOn);
-        self.dist_drive = value(ParamId::FxDistDrive);
-        self.dist_tone = value(ParamId::FxDistTone);
-        self.dist_mix = value(ParamId::FxDistMix);
+        if self.dist.set(on(ParamId::FxDistOn), value(ParamId::FxDistMix)) {
+            self.dist_lp = [0.0; 2];
+        }
+        let drive = value(ParamId::FxDistDrive);
+        self.dist_gain.target = db_to_gain(drive * 30.0);
+        self.dist_makeup.target = 1.0 / (1.0 + drive * 1.5);
+        // Tone: 0 = dark, 1 = bright, implemented as a one-pole tilt.
+        let tone = clamp01(0.03 + 0.9 * value(ParamId::FxDistTone));
+        self.dist_lp_coeff.target = 1.0 - self.pole_at_rate(1.0 - tone);
 
-        self.chorus_on = on(ParamId::FxChorusOn);
-        self.chorus_rate = value(ParamId::FxChorusRate);
-        self.chorus_depth = value(ParamId::FxChorusDepth);
-        self.chorus_mix = value(ParamId::FxChorusMix);
+        if self.chorus.set(on(ParamId::FxChorusOn), value(ParamId::FxChorusMix)) {
+            self.clear_chorus();
+        }
+        self.chorus_inc = value(ParamId::FxChorusRate) / self.sr;
+        self.chorus_depth.target = value(ParamId::FxChorusDepth);
 
-        self.delay_on = on(ParamId::FxDelayOn);
+        let delay_starts = self.delay.set(on(ParamId::FxDelayOn), value(ParamId::FxDelayMix));
         self.ping_pong = on(ParamId::FxDelayPingPong);
-        self.delay_feedback = value(ParamId::FxDelayFeedback);
-        self.delay_tone = value(ParamId::FxDelayTone);
-        self.delay_mix = value(ParamId::FxDelayMix);
+        self.delay_feedback.target = value(ParamId::FxDelayFeedback);
+        let tone = clamp01(0.05 + 0.9 * value(ParamId::FxDelayTone));
+        self.delay_lp_coeff.target = 1.0 - self.pole_at_rate(1.0 - tone);
         let mut delay_ms = value(ParamId::FxDelayTimeMs);
         if params[ParamId::FxDelaySyncMode.index()].round() as i32 == LfoSync::Tempo as i32 {
             let beats = time_div_beats(params[ParamId::FxDelaySyncDiv.index()].round().max(0.0) as usize);
             delay_ms = 60_000.0 / tempo_bpm.max(10.0) * beats;
+            // Half of a synced time is still on the grid.
+            while delay_ms > MAX_DELAY_SECONDS * 1000.0 {
+                delay_ms *= 0.5;
+            }
             // Matrix modulation of delay time still applies, in ms.
             if let Some(m) = mod_by_param {
                 delay_ms += m[ParamId::FxDelayTimeMs.index()];
             }
         }
-        self.delay_samples = (delay_ms * 0.001 * self.sr).clamp(2.0, MAX_DELAY_SECONDS * self.sr - 4.0);
+        self.delay_target = (delay_ms as f64 * 0.001 * self.sr as f64).clamp(2.0, (MAX_DELAY_SECONDS * self.sr) as f64);
+        if delay_starts {
+            self.clear_delay();
+            self.delay_pos = self.delay_target;
+        }
 
-        self.rev_on = on(ParamId::FxRevOn);
+        if self.rev.set(on(ParamId::FxRevOn), value(ParamId::FxRevMix)) {
+            self.clear_reverb();
+        }
         self.rev_size = value(ParamId::FxRevSize);
-        self.rev_damp = value(ParamId::FxRevDamp);
-        self.rev_mix = value(ParamId::FxRevMix);
-        self.rev_pre_delay_samples = (value(ParamId::FxRevPreDelay) * 0.001 * self.sr).clamp(1.0, 0.24 * self.sr);
+        self.rev_feedback.target = 0.7 + 0.28 * self.rev_size;
+        self.rev_damp.target = self.pole_at_rate(clamp01(value(ParamId::FxRevDamp)) * 0.4);
+        self.rev_pre_delay.target = (value(ParamId::FxRevPreDelay) * 0.001 * self.sr).clamp(1.0, 0.24 * self.sr);
+
+        if !self.primed {
+            self.primed = true;
+            for power in [&mut self.dist, &mut self.chorus, &mut self.delay, &mut self.rev] {
+                power.snap();
+            }
+            for v in [
+                &mut self.dist_gain,
+                &mut self.dist_makeup,
+                &mut self.dist_lp_coeff,
+                &mut self.chorus_depth,
+                &mut self.delay_feedback,
+                &mut self.delay_lp_coeff,
+                &mut self.rev_feedback,
+                &mut self.rev_damp,
+                &mut self.rev_pre_delay,
+            ] {
+                v.snap();
+            }
+            self.delay_pos = self.delay_target;
+        }
     }
 
     /// Processes the stereo buffers in place. Allocation-free.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let sr = self.sr;
-        let chorus_inc = self.chorus_rate / sr;
-        let chorus_base_ms = 12.0;
-        let comb_feedback = 0.7 + 0.28 * self.rev_size;
-        let damp = clamp01(self.rev_damp) * 0.4;
-        let dist_gain = db_to_gain(self.dist_drive * 30.0);
-        let dist_makeup = 1.0 / (1.0 + self.dist_drive * 1.5);
-        // Tone: 0 = dark, 1 = bright, implemented as a one-pole tilt.
-        let dist_lp_coeff = clamp01(0.03 + 0.9 * self.dist_tone);
-        let delay_lp_coeff = clamp01(0.05 + 0.9 * self.delay_tone);
+        if self.dist.running {
+            self.process_distortion(left, right);
+            self.dist.settle();
+        }
+        if self.chorus.running {
+            self.process_chorus(left, right);
+            self.chorus.settle();
+        }
+        if self.delay.running {
+            self.process_delay(left, right);
+            self.delay.settle();
+        }
+        if self.rev.running {
+            self.process_reverb(left, right);
+            self.rev.settle();
+        }
+    }
 
-        for (lo, ro) in left.iter_mut().zip(right.iter_mut()) {
-            let mut l = *lo;
-            let mut r = *ro;
+    fn process_distortion(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let step = self.smooth_step;
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let gain = self.dist_gain.next(step);
+            let makeup = self.dist_makeup.next(step);
+            let coeff = self.dist_lp_coeff.next(step);
+            let mix = self.dist.mix.next(step);
+            self.dist_lp[0] += coeff * (soft_clip(*l * gain) * makeup - self.dist_lp[0]);
+            self.dist_lp[1] += coeff * (soft_clip(*r * gain) * makeup - self.dist_lp[1]);
+            *l = lerp(*l, self.dist_lp[0], mix);
+            *r = lerp(*r, self.dist_lp[1], mix);
+        }
+    }
 
-            if self.dist_on {
-                let dl = soft_clip(l * dist_gain) * dist_makeup;
-                let dr = soft_clip(r * dist_gain) * dist_makeup;
-                self.dist_lp_l += dist_lp_coeff * (dl - self.dist_lp_l);
-                self.dist_lp_r += dist_lp_coeff * (dr - self.dist_lp_r);
-                l = lerp(l, self.dist_lp_l, self.dist_mix);
-                r = lerp(r, self.dist_lp_r, self.dist_mix);
+    fn process_chorus(&mut self, left: &mut [f32], right: &mut [f32]) {
+        const BASE_MS: f32 = 12.0;
+        const DEPTH_MS: f32 = 8.0;
+        let step = self.smooth_step;
+        let samples_per_ms = 0.001 * self.sr;
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            self.chorus_phase += self.chorus_inc;
+            if self.chorus_phase >= 1.0 {
+                self.chorus_phase -= 1.0;
             }
+            let depth_ms = self.chorus_depth.next(step) * DEPTH_MS;
+            let mix = self.chorus.mix.next(step);
+            let d1 = (BASE_MS + depth_ms * fast_sin01(self.chorus_phase)) * samples_per_ms;
+            let d2 = (BASE_MS + depth_ms * fast_sin01(self.chorus_phase + 0.25)) * samples_per_ms;
+            let wet_l = self.chorus_lines[0].read(d1);
+            let wet_r = self.chorus_lines[1].read(d2);
+            self.chorus_lines[0].write(*l);
+            self.chorus_lines[1].write(*r);
+            *l = lerp(*l, 0.5 * (*l + wet_l), mix);
+            *r = lerp(*r, 0.5 * (*r + wet_r), mix);
+        }
+    }
 
-            if self.chorus_on {
-                self.chorus_phase += chorus_inc;
-                if self.chorus_phase >= 1.0 {
-                    self.chorus_phase -= 1.0;
-                }
-                let mod1 = fast_sin01(self.chorus_phase);
-                let mod2 = fast_sin01(self.chorus_phase + 0.25);
-                let depth_ms = self.chorus_depth * 8.0;
-                let d1 = (chorus_base_ms + depth_ms * mod1) * 0.001 * sr;
-                let d2 = (chorus_base_ms + depth_ms * mod2) * 0.001 * sr;
-                let wet_l = self.chorus_l.read(d1);
-                let wet_r = self.chorus_r.read(d2);
-                self.chorus_l.write(l);
-                self.chorus_r.write(r);
-                l = lerp(l, 0.5 * (l + wet_l), self.chorus_mix);
-                r = lerp(r, 0.5 * (r + wet_r), self.chorus_mix);
+    fn process_delay(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let step = self.smooth_step;
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let distance = self.delay_target - self.delay_pos;
+            if distance.abs() < 1.0e-3 {
+                self.delay_pos = self.delay_target;
+            } else {
+                self.delay_pos += self.time_step * distance;
             }
+            let whole = self.delay_pos as usize;
+            let (wet_l, wet_r) = if whole <= self.delay_filled {
+                // The first sample written has no older neighbour to blend with.
+                let frac = if whole == self.delay_filled { 0.0 } else { (self.delay_pos - whole as f64) as f32 };
+                (self.delay_lines[0].tap(whole, frac), self.delay_lines[1].tap(whole, frac))
+            } else {
+                (0.0, 0.0)
+            };
 
-            if self.delay_on {
-                let wet_l = self.delay_l.read(self.delay_samples);
-                let wet_r = self.delay_r.read(self.delay_samples);
-                self.delay_lp_l += delay_lp_coeff * (wet_l - self.delay_lp_l);
-                self.delay_lp_r += delay_lp_coeff * (wet_r - self.delay_lp_r);
-                if self.ping_pong {
-                    self.delay_l.write(l + self.delay_lp_r * self.delay_feedback);
-                    self.delay_r.write(r + self.delay_lp_l * self.delay_feedback);
-                } else {
-                    self.delay_l.write(l + self.delay_lp_l * self.delay_feedback);
-                    self.delay_r.write(r + self.delay_lp_r * self.delay_feedback);
+            let coeff = self.delay_lp_coeff.next(step);
+            let feedback = self.delay_feedback.next(step);
+            let mix = self.delay.mix.next(step);
+            self.delay_lp[0] += coeff * (wet_l - self.delay_lp[0]);
+            self.delay_lp[1] += coeff * (wet_r - self.delay_lp[1]);
+            let (back_l, back_r) =
+                if self.ping_pong { (self.delay_lp[1], self.delay_lp[0]) } else { (self.delay_lp[0], self.delay_lp[1]) };
+            self.delay_lines[0].write(*l + back_l * feedback);
+            self.delay_lines[1].write(*r + back_r * feedback);
+            self.delay_filled += 1;
+            *l = lerp(*l, wet_l, mix);
+            *r = lerp(*r, wet_r, mix);
+        }
+        // Only ever compared with a delay time: no need to count on for hours.
+        self.delay_filled = self.delay_filled.min(self.delay_lines[0].buffer.len());
+    }
+
+    fn process_reverb(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let step = self.smooth_step;
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let feedback = self.rev_feedback.next(step);
+            let damp = self.rev_damp.next(step);
+            let pre_delay = self.rev_pre_delay.next(step);
+            let mix = self.rev.mix.next(step);
+            for (ch, x) in [l, r].into_iter().enumerate() {
+                self.pre_delays[ch].write(*x);
+                let input = self.pre_delays[ch].read(pre_delay) * 0.4;
+                let mut wet = 0.0;
+                for comb in &mut self.combs[ch] {
+                    wet += comb.process(input, feedback, damp);
                 }
-                l = lerp(l, wet_l, self.delay_mix);
-                r = lerp(r, wet_r, self.delay_mix);
+                for allpass in &mut self.allpasses[ch] {
+                    wet = allpass.process(wet, 0.5);
+                }
+                *x = lerp(*x, wet * 0.3, mix);
             }
-
-            if self.rev_on {
-                self.pre_delay_l.write(l);
-                self.pre_delay_r.write(r);
-                let in_l = self.pre_delay_l.read(self.rev_pre_delay_samples) * 0.4;
-                let in_r = self.pre_delay_r.read(self.rev_pre_delay_samples) * 0.4;
-
-                let mut wet_l = 0.0;
-                let mut wet_r = 0.0;
-                for c in 0..4 {
-                    wet_l += self.combs[0][c].process(in_l, comb_feedback, damp);
-                    wet_r += self.combs[1][c].process(in_r, comb_feedback, damp);
-                }
-                for a in 0..2 {
-                    wet_l = self.allpasses[0][a].process(wet_l, 0.5);
-                    wet_r = self.allpasses[1][a].process(wet_r, 0.5);
-                }
-                l = lerp(l, wet_l * 0.3, self.rev_mix);
-                r = lerp(r, wet_r * 0.3, self.rev_mix);
-            }
-
-            *lo = l;
-            *ro = r;
         }
     }
 
     /// Reported to the host as the plugin tail.
     pub fn tail_seconds(&self) -> f32 {
         let mut tail: f32 = 0.0;
-        if self.delay_on {
-            let repeats = if self.delay_feedback >= 0.99 {
-                40.0
-            } else {
-                (4.0 / (1.0 - self.delay_feedback).max(0.01)).min(40.0)
-            };
-            tail = tail.max(self.delay_samples / self.sr * repeats);
+        if self.delay.on {
+            let feedback = self.delay_feedback.target;
+            let repeats = if feedback >= 0.99 { 40.0 } else { (4.0 / (1.0 - feedback).max(0.01)).min(40.0) };
+            tail = tail.max(self.delay_target as f32 / self.sr * repeats);
         }
-        if self.rev_on {
+        if self.rev.on {
             tail = tail.max(1.0 + self.rev_size * 6.0);
         }
         tail
@@ -507,5 +622,102 @@ mod tests {
         let (mut l, mut r) = (vec![0.5; 64], vec![0.5; 64]);
         fx.process(&mut l, &mut r);
         assert!((l[63] - 0.5).abs() > 1.0e-3, "distortion stayed dry");
+    }
+
+    fn with(set: &[(ParamId, f32)]) -> [f32; NUM_PARAMS] {
+        let mut params = defaults();
+        for &(id, v) in set {
+            params[id.index()] = v;
+        }
+        params
+    }
+
+    fn peak(x: &[f32]) -> f32 {
+        x.iter().fold(0.0, |m, v| m.max(v.abs()))
+    }
+
+    /// Switching a module back on must not replay what its delay lines held
+    /// when it was switched off.
+    #[test]
+    fn a_module_switched_back_on_starts_silent() {
+        for on in [ParamId::FxChorusOn, ParamId::FxDelayOn, ParamId::FxRevOn] {
+            let enabled = with(&[(on, 1.0), (ParamId::FxDelayTimeMs, 300.0), (ParamId::FxDelaySyncMode, 0.0)]);
+            let mut fx = chain(&enabled);
+            let (mut l, mut r) = (vec![0.5; 9600], vec![0.5; 9600]);
+            fx.process(&mut l, &mut r);
+            fx.set_params(&defaults(), None, 120.0);
+            let (mut l, mut r) = (vec![0.0; 9600], vec![0.0; 9600]);
+            fx.process(&mut l, &mut r);
+            fx.set_params(&enabled, None, 120.0);
+            let (mut l, mut r) = (vec![0.0; 48_000], vec![0.0; 48_000]);
+            fx.process(&mut l, &mut r);
+            assert!(peak(&l) < 1.0e-4, "{on:?} replayed {}", peak(&l));
+        }
+    }
+
+    /// Moving the delay time glides the read position. Jumping there cut
+    /// the echo mid-wave, a click for every step of a modulated time.
+    #[test]
+    fn changing_the_delay_time_does_not_click() {
+        let at = |ms: f32| {
+            with(&[
+                (ParamId::FxDelayOn, 1.0), (ParamId::FxDelaySyncMode, 0.0), (ParamId::FxDelayTimeMs, ms),
+                (ParamId::FxDelayMix, 1.0), (ParamId::FxDelayFeedback, 0.0),
+            ])
+        };
+        let mut fx = chain(&at(200.0));
+        let mut jump = 0.0_f32;
+        let mut last = 0.0;
+        for block in 0..400 {
+            fx.set_params(&at(if block < 200 { 200.0 } else { 203.1 }), None, 120.0);
+            let mut l: Vec<f32> = (0..128).map(|i| (std::f32::consts::TAU * 110.0 * (block * 128 + i) as f32 / 48_000.0).sin()).collect();
+            let mut r = l.clone();
+            fx.process(&mut l, &mut r);
+            for v in l {
+                if block > 150 {
+                    jump = jump.max((v - last).abs());
+                }
+                last = v;
+            }
+        }
+        // A 110 Hz sine moves by 0.0144 per sample.
+        assert!(jump < 0.03, "{jump}");
+    }
+
+    /// Long synced times stay on the grid at slow tempos; a delay line of
+    /// 2.1 s cut a whole note short below 114 bpm.
+    #[test]
+    fn a_whole_note_delay_keeps_time_at_slow_tempos() {
+        let params = with(&[
+            (ParamId::FxDelayOn, 1.0), (ParamId::FxDelaySyncMode, 1.0), (ParamId::FxDelaySyncDiv, 0.0),
+            (ParamId::FxDelayMix, 1.0), (ParamId::FxDelayFeedback, 0.0),
+        ]);
+        let mut fx = FxChain::default();
+        fx.prepare(48_000.0);
+        // 1/1 at 80 bpm = 3 s.
+        fx.set_params(&params, None, 80.0);
+        let (mut l, mut r) = (vec![0.0; 150_000], vec![0.0; 150_000]);
+        l[0] = 1.0;
+        fx.process(&mut l, &mut r);
+        let echo = l.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert!((echo as i32 - 144_000).abs() <= 1, "echo at {echo}");
+    }
+
+    /// The tone controls are filters in Hz, not per sample: the same setting
+    /// passes the same amount of a 4 kHz tone at any host rate.
+    #[test]
+    fn tone_does_not_depend_on_the_sample_rate() {
+        let level = |sr: f64| {
+            let params = with(&[(ParamId::FxDistOn, 1.0), (ParamId::FxDistDrive, 0.0), (ParamId::FxDistTone, 0.1)]);
+            let mut fx = FxChain::default();
+            fx.prepare(sr);
+            fx.set_params(&params, None, 120.0);
+            let mut l: Vec<f32> = (0..9600).map(|i| 0.1 * (std::f64::consts::TAU * 4000.0 * i as f64 / sr).sin() as f32).collect();
+            let mut r = l.clone();
+            fx.process(&mut l, &mut r);
+            peak(&l[4800..])
+        };
+        let (a, b) = (level(48_000.0), level(192_000.0));
+        assert!((b / a - 1.0).abs() < 0.15, "48 kHz {a}, 192 kHz {b}");
     }
 }

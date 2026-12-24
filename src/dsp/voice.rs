@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::common::{clamp01, fast_exp2, fast_sin01, fast_tanh, lerp, midi_to_hz_fast, Rng, MATRIX_SLOTS, PI};
+use super::common::{clamp01, fast_exp2, fast_sin01, fast_tanh, lerp, midi_to_hz_fast, Rng, MATRIX_SLOTS, PI, RENDER_CHUNK};
 use super::envelope::{Envelope, Stage};
 use super::filters::MultiFilter;
 use super::lfo::Lfo;
@@ -28,8 +28,10 @@ pub struct GlobalMod {
     pub pitch_bend: f32,
     pub aftertouch: f32,
     pub cc: [f32; 128],
-    /// Free-running (retrigger = Free) LFO values.
+    /// Free-running (retrigger = Free) LFO values at the end of the chunk.
     pub lfo: [f32; 2],
+    /// The same LFOs for every sample of the chunk being rendered.
+    pub lfo_chunk: [[f32; RENDER_CHUNK]; 2],
     pub tempo_bpm: f32,
     /// True while an editor is open: voice LFOs and the MOD envelope then keep
     /// running even when nothing listens to them, so their displays stay live.
@@ -44,6 +46,7 @@ impl Default for GlobalMod {
             aftertouch: 0.0,
             cc: [0.0; 128],
             lfo: [0.0; 2],
+            lfo_chunk: [[0.0; RENDER_CHUNK]; 2],
             tempo_bpm: 120.0,
             gui_attached: false,
         }
@@ -186,6 +189,10 @@ pub struct Voice {
     modulation_rate: f32,
     active: bool,
     releasing: bool,
+    /// Key up, but the sustain pedal keeps the note going.
+    pedal_held: bool,
+    /// Not rendered yet: the filter starts at its cutoff instead of gliding there.
+    fresh: bool,
     midi_note: u8,
     midi_channel: u8,
     note_id: i32,
@@ -237,6 +244,8 @@ impl Default for Voice {
             modulation_rate: 48_000.0,
             active: false,
             releasing: false,
+            pedal_held: false,
+            fresh: false,
             midi_note: 60,
             midi_channel: 0,
             note_id: -1,
@@ -304,13 +313,16 @@ impl Voice {
         self.env_mod.set_sample_rate(base_rate);
         self.lfo1.set_sample_rate(base_rate);
         self.lfo2.set_sample_rate(base_rate);
-        // 10 ms steal fade.
+        // 10 ms steal fade. One that is running keeps its gain.
+        let progress = self.steal_fade as f32 / self.steal_fade_length as f32;
         self.steal_fade_length = ((self.sample_rate * 0.01) as u32).max(1);
+        self.steal_fade = (progress * self.steal_fade_length as f32).ceil() as u32;
     }
 
     pub fn reset(&mut self) {
         self.active = false;
         self.releasing = false;
+        self.pedal_held = false;
         self.steal_fade = 0;
         self.env_amp.reset();
         self.env_mod.reset();
@@ -349,6 +361,8 @@ impl Voice {
         self.velocity = clamp01(velocity);
         self.active = true;
         self.releasing = false;
+        self.pedal_held = false;
+        self.fresh = true;
         self.steal_fade = 0;
         self.expr = NoteExpression::default();
 
@@ -363,8 +377,13 @@ impl Voice {
         self.glide_target = self.midi_note as f32;
         self.glide_pitch = glide_from_note.unwrap_or(self.glide_target);
 
-        // Matrix offsets are from the last render; a fresh voice starts clean.
+        // Nothing carries over from the note this slot played before: its
+        // envelopes and LFOs would modulate the first chunk of this one.
         self.mod_offsets = [0.0; MAX_MOD_TARGETS];
+        self.last_amp_env = 0.0;
+        self.last_mod_env = 0.0;
+        self.last_osc_peak = [0.0; 2];
+        self.lfo1_phase_tracker = 0.0;
         self.update_voice_rates(ctx);
 
         let p = ctx.params;
@@ -380,10 +399,44 @@ impl Voice {
             self.lfo2.reset(p[ParamId::Lfo2Phase.index()] / 360.0);
         }
 
+        self.last_lfo = [
+            if self.use_voice_lfo[0] { self.lfo1.start_value() } else { ctx.globals.lfo[0] },
+            if self.use_voice_lfo[1] { self.lfo2.start_value() } else { ctx.globals.lfo[1] },
+        ];
+
+        // The envelopes decide at their start whether there is an attack at
+        // all, so rows that modulate their times have to be in effect by then.
+        self.compile_rows(ctx.snapshot);
+        self.evaluate_matrix(ctx.globals);
+        self.update_voice_rates(ctx);
         self.env_amp.note_on();
         self.env_mod.note_on();
+        self.last_amp_env = self.env_amp.value();
+        self.last_mod_env = self.env_mod.value() * self.mod_env_gain(p);
         self.filter.reset();
-        self.filter_cutoff_smoothed = p[ParamId::FilterCutoff.index()].clamp(20.0, self.sample_rate * 0.45);
+    }
+
+    /// Moves the sounding note to another key without restarting it (legato):
+    /// the pitch glides, the envelopes carry on.
+    pub fn move_to(&mut self, params: &[f32; NUM_PARAMS], midi_note: u8, channel: u8, note_id: i32) {
+        self.midi_note = midi_note.min(127);
+        self.midi_channel = channel;
+        self.note_id = note_id;
+        self.glide_target = self.midi_note as f32;
+        // Retrigger "Note" restarts an LFO with every note, "Voice" only with
+        // every voice.
+        if lfo_retrig(params[ParamId::Lfo1Retrig.index()]) == LfoRetrig::Note {
+            self.lfo1.reset(params[ParamId::Lfo1Phase.index()] / 360.0);
+        }
+        if lfo_retrig(params[ParamId::Lfo2Retrig.index()]) == LfoRetrig::Note {
+            self.lfo2.reset(params[ParamId::Lfo2Phase.index()] / 360.0);
+        }
+    }
+
+    /// Depth of the mod envelope for this note's velocity, like the velocity
+    /// amount of the amp envelope.
+    fn mod_env_gain(&self, p: &[f32; NUM_PARAMS]) -> f32 {
+        lerp(1.0, self.velocity, p[ParamId::EnvModVelAmount.index()])
     }
 
     pub fn note_off(&mut self) {
@@ -391,6 +444,7 @@ impl Voice {
             return;
         }
         self.releasing = true;
+        self.pedal_held = false;
         self.env_amp.note_off();
         self.env_mod.note_off();
     }
@@ -405,6 +459,7 @@ impl Voice {
     pub fn kill(&mut self) {
         self.active = false;
         self.releasing = false;
+        self.pedal_held = false;
         self.steal_fade = 0;
         self.env_amp.kill();
         self.env_mod.kill();
@@ -418,6 +473,21 @@ impl Voice {
     }
     pub fn is_stealing(&self) -> bool {
         self.steal_fade > 0
+    }
+    /// Playing a note that is neither released nor being stolen.
+    pub fn is_sounding(&self) -> bool {
+        self.active && !self.releasing && self.steal_fade == 0
+    }
+    pub fn is_pedal_held(&self) -> bool {
+        self.pedal_held
+    }
+    /// The key went up while the sustain pedal was down.
+    pub fn hold_by_pedal(&mut self) {
+        self.pedal_held = true;
+    }
+    /// Pitch the glide has reached, as a note number.
+    pub fn glide_pitch(&self) -> f32 {
+        self.glide_pitch
     }
     pub fn note(&self) -> u8 {
         self.midi_note
@@ -443,8 +513,9 @@ impl Voice {
     pub fn amp_env_value(&self) -> f32 {
         self.last_amp_env
     }
+    /// The envelope itself, before the velocity amount scales it.
     pub fn mod_env_value(&self) -> f32 {
-        self.last_mod_env
+        self.env_mod.value()
     }
     pub fn amp_env_stage(&self) -> Stage {
         self.env_amp.stage()
@@ -458,6 +529,10 @@ impl Voice {
     }
     pub fn lfo_value(&self, index: usize) -> f32 {
         self.last_lfo[index.min(1)]
+    }
+    /// The LFO's value when it restarts with the voice, `None` when it runs free.
+    pub fn retriggered_lfo(&self, index: usize) -> Option<f32> {
+        self.use_voice_lfo[index.min(1)].then(|| self.lfo_value(index))
     }
     pub fn osc_frame(&self, osc: usize) -> usize {
         if osc == 0 {
@@ -693,7 +768,9 @@ impl Voice {
         let cutoff = cutoff.clamp(20.0, self.sample_rate * 0.45);
 
         // 5 ms minimum ramp per SPEC 7 so cutoff jumps never click.
-        let coeff = 1.0 - (-(num_samples as f32) / (0.005 * self.sample_rate)).exp();
+        // A new note has nothing to ramp from.
+        let coeff = if self.fresh { 1.0 } else { 1.0 - (-(num_samples as f32) / (0.005 * self.sample_rate)).exp() };
+        self.fresh = false;
         self.filter_cutoff_smoothed += clamp01(coeff) * (cutoff - self.filter_cutoff_smoothed);
 
         self.filter.set_params(
@@ -759,6 +836,7 @@ impl Voice {
 
         let bend_range = p[MasterBendRange.index()];
         let vel_gain = lerp(1.0, self.velocity, p[EnvAmpVelAmount.index()]);
+        let mod_env_gain = self.mod_env_gain(p);
         let vibrato_inc = VIBRATO_RATE_HZ / self.modulation_rate;
         let factor = oversampling_factor.max(1);
         let bend = globals.pitch_bend * bend_range;
@@ -841,6 +919,7 @@ impl Voice {
         let mut data_b = FrameData::resolve(table_b, &frame_b);
 
         let mut mod_countdown: usize = 0;
+        let mut tick: usize = 0;
         for i in 0..num_samples {
             // Modulation ticks once per output sample; audio runs at the
             // oversampled rate.
@@ -850,13 +929,12 @@ impl Voice {
             if mod_tick {
                 self.last_amp_env = self.env_amp.next();
                 if mod_env_used {
-                    self.last_mod_env = self.env_mod.next();
+                    self.last_mod_env = self.env_mod.next() * mod_env_gain;
                 }
 
                 // Voice-scope LFOs only run when something listens to them.
                 if lfo_needed[0] {
-                    let value = self.lfo1.next();
-                    self.last_lfo[0] = if self.use_voice_lfo[0] { value } else { globals.lfo[0] };
+                    self.last_lfo[0] = if self.use_voice_lfo[0] { self.lfo1.next() } else { globals.lfo_chunk[0][tick] };
                     // "Random (per voice cycle)" refreshes on each LFO 1 upward
                     // zero crossing.
                     if self.lfo1_phase_tracker <= 0.0 && self.last_lfo[0] > 0.0 {
@@ -865,9 +943,9 @@ impl Voice {
                     self.lfo1_phase_tracker = self.last_lfo[0];
                 }
                 if lfo_needed[1] {
-                    let value = self.lfo2.next();
-                    self.last_lfo[1] = if self.use_voice_lfo[1] { value } else { globals.lfo[1] };
+                    self.last_lfo[1] = if self.use_voice_lfo[1] { self.lfo2.next() } else { globals.lfo_chunk[1][tick] };
                 }
+                tick += 1;
 
                 if audio_rate {
                     self.evaluate_matrix(globals);
@@ -935,7 +1013,8 @@ impl Voice {
             in_b.pan_l = pan_b_l;
             in_b.pan_r = pan_b_r;
             in_b.phase_mod = phase_mod_b + fm_index * a.mono;
-            in_b.sync_reset = self.osc_a.did_wrap();
+            // An oscillator that is off keeps the flag of its last sample.
+            in_b.sync_age = if osc_a_on { self.osc_a.wrap_age() } else { None };
             let mut b = if osc_b_on { self.osc_b.process(&in_b, data_b, frame_b.nearest()) } else { StereoSample::default() };
             if am_index > 0.0 {
                 let am_gain = 1.0 - am_index + am_index * (0.5 + 0.5 * a.mono);
@@ -1004,6 +1083,7 @@ impl Voice {
             if fade_finished || !self.env_amp.is_active() {
                 self.active = false;
                 self.releasing = false;
+                self.pedal_held = false;
                 self.steal_fade = 0;
                 break;
             }

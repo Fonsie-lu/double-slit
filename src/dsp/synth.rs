@@ -13,11 +13,12 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::common::{fast_exp2, MATRIX_SLOTS, MAX_VOICES};
+use super::common::{fast_exp2, MATRIX_SLOTS, MAX_VOICES, RENDER_CHUNK};
 use super::fx::FxChain;
+use super::held_notes::{HeldNote, HeldNotes};
 use super::lfo::Lfo;
 use super::mod_matrix::{apply_mod_curve, mod_target, mod_target_index_for_param, ModSource, Snapshot, NUM_FIXED_SOURCES};
-use super::params::{defaults, time_div_beats, LfoShape, LfoSync, ParamId, NUM_PARAMS};
+use super::params::{defaults, time_div_beats, LfoShape, LfoSync, ParamId, VoiceMode, NUM_PARAMS};
 use super::resampler::Decimator;
 use super::shared::SynthShared;
 use super::voice::{GlobalMod, Voice, VoiceContext};
@@ -111,6 +112,9 @@ pub struct Synth {
     order_counter: u64,
     note_seed_counter: u32,
     last_note_played: Option<u8>,
+    /// Keys that are down, for the mono modes.
+    held: HeldNotes,
+    sustain_pedal: bool,
     master_gain: super::common::Smoother,
     meter_state: [f32; 2],
 }
@@ -119,7 +123,7 @@ impl Synth {
     /// Extra slots hold stolen voices while they fade.
     pub const VOICE_POOL: usize = MAX_VOICES + 4;
     /// Inner render chunk (output samples).
-    pub const CHUNK: usize = 32;
+    pub const CHUNK: usize = RENDER_CHUNK;
 
     pub fn new(shared: Arc<SynthShared>) -> Self {
         let active_tables = [shared.table(0), shared.table(1)];
@@ -146,6 +150,8 @@ impl Synth {
             order_counter: 0,
             note_seed_counter: 1,
             last_note_played: None,
+            held: HeldNotes::default(),
+            sustain_pedal: false,
             master_gain: super::common::Smoother::default(),
             meter_state: [0.0; 2],
         }
@@ -183,7 +189,6 @@ impl Synth {
         self.shared.feedback.analyzer_wet.clear();
         self.shared.feedback.analyzer_dry.clear();
         self.master_gain.prepare(sample_rate, 0.01);
-        self.master_gain.reset(self.params[ParamId::MasterVolume.index()]);
 
         // Force apply_rate on the first block.
         self.factor_in_use = 0;
@@ -192,10 +197,15 @@ impl Synth {
         self.reset();
     }
 
+    /// Back to the state after [`Self::prepare`]: what is played next renders
+    /// the same samples as on a new engine.
     pub fn reset(&mut self) {
         for v in &mut self.voices {
-            v.kill();
+            v.reset();
         }
+        self.held.clear();
+        self.sustain_pedal = false;
+        self.master_gain.reset(self.params[ParamId::MasterVolume.index()]);
         self.fx.reset();
         for d in &mut self.decimators {
             d.reset();
@@ -285,36 +295,105 @@ impl Synth {
         self.voices.iter().position(|v| !v.is_active())
     }
 
-    fn oldest_voice(&self, include_stealing: bool) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for (i, v) in self.voices.iter().enumerate() {
-            if !v.is_active() || (!include_stealing && v.is_stealing()) {
-                continue;
-            }
-            if best.is_none_or(|b| v.start_order() < self.voices[b].start_order()) {
-                best = Some(i);
-            }
-        }
-        best
+    /// The voice to give up for a new note: the oldest one that is only
+    /// ringing out, else the oldest. Voices already fading are left alone
+    /// unless `include_stealing`.
+    fn voice_to_steal(&self, include_stealing: bool) -> Option<usize> {
+        let candidates = self.voices.iter().enumerate().filter(|(_, v)| v.is_active() && (include_stealing || !v.is_stealing()));
+        candidates.min_by_key(|(_, v)| (!v.is_stealing(), !v.is_releasing(), v.start_order())).map(|(i, _)| i)
     }
 
     fn playing_voices(&self) -> usize {
         self.voices.iter().filter(|v| v.is_active() && !v.is_stealing()).count()
     }
 
+    fn voice_mode(&self) -> VoiceMode {
+        VoiceMode::from_value(self.params[ParamId::MasterVoiceMode.index()])
+    }
+
     pub fn note_on(&mut self, channel: u8, note: u8, velocity: f32, note_id: i32) {
-        let polyphony = (self.params[ParamId::MasterPolyphony.index()].round() as usize).clamp(1, MAX_VOICES);
-        if self.playing_voices() >= polyphony {
-            // Oldest-note stealing with a short fade; the fading voice keeps its
-            // slot from the reserve pool so the new note can start immediately.
-            if let Some(victim) = self.oldest_voice(false) {
-                self.voices[victim].steal();
-            }
+        let played = HeldNote { channel, note, note_id, velocity };
+        self.held.press(played);
+        if self.voice_mode() != VoiceMode::Poly {
+            self.play_mono(played);
+            return;
         }
 
+        // Striking a key again ends what the pedal kept of it.
+        for v in self.voices.iter_mut().filter(|v| v.is_sounding() && v.is_pedal_held()) {
+            if v.note() == note && v.channel() == channel {
+                v.note_off();
+            }
+        }
+        // Stealing is a short fade; the fading voice keeps its slot from the
+        // reserve pool so the new note can start immediately. More than one
+        // has to go after the polyphony was turned down.
+        let polyphony = (self.params[ParamId::MasterPolyphony.index()].round() as usize).clamp(1, MAX_VOICES);
+        while self.playing_voices() >= polyphony {
+            let Some(victim) = self.voice_to_steal(false) else { break };
+            self.voices[victim].steal();
+        }
+        self.start_voice(played, self.last_note_played.map(|n| n as f32));
+    }
+
+    /// The mono modes: `played` takes over from whatever sounds.
+    fn play_mono(&mut self, played: HeldNote) {
+        let sounding = self.newest_sounding();
+        if self.voice_mode() == VoiceMode::Legato {
+            match sounding {
+                Some(i) => {
+                    self.voices[i].move_to(&self.params, played.note, played.channel, played.note_id);
+                    self.last_note_played = Some(played.note);
+                }
+                None => {
+                    // Only overlapping notes glide.
+                    self.fade_all_voices();
+                    self.start_voice(played, None);
+                }
+            }
+            return;
+        }
+        // A note played during a glide continues from the pitch it reached.
+        let from = sounding.map(|i| self.voices[i].glide_pitch()).or(self.last_note_played.map(|n| n as f32));
+        self.fade_all_voices();
+        self.start_voice(played, from);
+    }
+
+    /// After a key or the pedal went up in a mono mode: returns to the newest
+    /// key still down, or releases the note.
+    fn update_mono(&mut self) {
+        let Some(sounding) = self.newest_sounding() else { return };
+        let v = &self.voices[sounding];
+        if self.held.contains(v.channel(), v.note(), v.note_id()) {
+            return;
+        }
+        match self.held.newest() {
+            Some(previous) => self.play_mono(previous),
+            None => {
+                for v in self.voices.iter_mut().filter(|v| v.is_sounding()) {
+                    v.note_off();
+                }
+            }
+        }
+    }
+
+    fn newest_sounding(&self) -> Option<usize> {
+        let sounding = self.voices.iter().enumerate().filter(|(_, v)| v.is_sounding());
+        sounding.max_by_key(|(_, v)| v.start_order()).map(|(i, _)| i)
+    }
+
+    fn fade_all_voices(&mut self) {
+        for v in &mut self.voices {
+            v.steal();
+        }
+    }
+
+    /// Starts `played` on a free slot, gliding from `glide_from` when a glide
+    /// time is set.
+    fn start_voice(&mut self, played: HeldNote, glide_from: Option<f32>) {
         let index = match self.find_free_voice() {
             Some(i) => i,
-            None => match self.oldest_voice(true) {
+            None => match self.voice_to_steal(true) {
                 Some(i) => {
                     self.voices[i].kill();
                     i
@@ -323,8 +402,7 @@ impl Synth {
             },
         };
 
-        let glide = self.params[ParamId::MasterGlide.index()];
-        let glide_from = if glide > 0.0 { self.last_note_played.map(|n| n as f32) } else { None };
+        let glide_from = glide_from.filter(|_| self.params[ParamId::MasterGlide.index()] > 0.0);
         let seed = self.note_seed_counter;
         self.note_seed_counter = self.note_seed_counter.wrapping_add(1);
         self.order_counter += 1;
@@ -340,42 +418,86 @@ impl Synth {
             lfo_shapes: [self.active_shapes[0].as_ref(), self.active_shapes[1].as_ref()],
         };
         let voice = &mut self.voices[index];
-        voice.note_on(&ctx, note, velocity, channel, note_id, seed, glide_from);
+        voice.note_on(&ctx, played.note, played.velocity, played.channel, played.note_id, seed, glide_from);
         voice.set_start_order(order);
-        self.last_note_played = Some(note);
+        self.last_note_played = Some(played.note);
     }
 
     /// Hosts that send CLAP notes give us note IDs; plain MIDI has none, so
     /// fall back to channel + key. A negative `note_id` means "no ID".
-    fn voice_matches(voice: &Voice, channel: Option<u8>, key: Option<u8>, note_id: i32) -> bool {
-        if note_id >= 0 && voice.note_id() >= 0 {
-            return voice.note_id() == note_id;
-        }
-        key.is_none_or(|k| voice.note() == k) && channel.is_none_or(|c| voice.channel() == c)
+    fn voice_matches(voice: &Voice, channel: u8, key: u8, note_id: i32) -> bool {
+        HeldNote { channel: voice.channel(), note: voice.note(), note_id: voice.note_id(), velocity: 0.0 }.is(channel, key, note_id)
     }
 
     pub fn note_off(&mut self, channel: u8, note: u8, note_id: i32) {
-        for v in &mut self.voices {
-            if !v.is_active() || v.is_releasing() || v.is_stealing() {
-                continue;
+        self.held.release(channel, note, note_id, self.sustain_pedal);
+        if self.voice_mode() != VoiceMode::Poly {
+            self.update_mono();
+            return;
+        }
+        for v in self.voices.iter_mut().filter(|v| v.is_sounding()) {
+            if Self::voice_matches(v, channel, note, note_id) {
+                if self.sustain_pedal {
+                    v.hold_by_pedal();
+                } else {
+                    v.note_off();
+                }
             }
-            if Self::voice_matches(v, Some(channel), Some(note), note_id) {
-                v.note_off();
-            }
+        }
+    }
+
+    /// Ends a note at once, without its release: the host's "choke", as for
+    /// a hi-hat cut by the next one.
+    pub fn choke(&mut self, channel: u8, note: u8, note_id: i32) {
+        self.held.release(channel, note, note_id, false);
+        for v in self.voices.iter_mut().filter(|v| Self::voice_matches(v, channel, note, note_id)) {
+            v.steal();
+        }
+    }
+
+    /// Sustain pedal (CC 64): keys released while it is down keep sounding
+    /// until it goes up.
+    fn set_sustain_pedal(&mut self, down: bool) {
+        if down == self.sustain_pedal {
+            return;
+        }
+        self.sustain_pedal = down;
+        if down {
+            return;
+        }
+        self.held.release_pedal();
+        for v in self.voices.iter_mut().filter(|v| v.is_sounding() && v.is_pedal_held()) {
+            v.note_off();
+        }
+        if self.voice_mode() != VoiceMode::Poly {
+            self.update_mono();
         }
     }
 
     pub fn all_notes_off(&mut self) {
-        for v in self.voices.iter_mut().filter(|v| v.is_active()) {
+        self.held.clear();
+        for v in self.voices.iter_mut().filter(|v| v.is_sounding()) {
             v.note_off();
         }
     }
 
     pub fn all_sound_off(&mut self) {
+        self.held.clear();
         for v in &mut self.voices {
             v.kill();
         }
         self.shared.feedback.voice_count.store(0, RELAXED);
+    }
+
+    /// CC 121: wheels, pressure and pedals back to rest; other controllers
+    /// keep their value, as the MIDI specification asks.
+    pub fn reset_controllers(&mut self) {
+        self.set_pitch_bend(0.0);
+        self.set_channel_pressure(0.0);
+        self.set_control_change(1, 0.0);
+        for cc in 64..=67 {
+            self.set_control_change(cc, 0.0);
+        }
     }
 
     pub fn set_pitch_bend(&mut self, bipolar: f32) {
@@ -390,28 +512,22 @@ impl Synth {
         self.globals.aftertouch = value.clamp(0.0, 1.0);
     }
 
-    pub fn set_poly_pressure(&mut self, channel: u8, note: u8, value: f32) {
-        for v in &mut self.voices {
-            if v.is_active() && v.note() == note && v.channel() == channel {
-                v.expression().pressure = value.clamp(0.0, 1.0);
-            }
-        }
-    }
-
     pub fn set_control_change(&mut self, cc: u8, value: f32) {
         if cc > 127 {
             return;
         }
         let v = value.clamp(0.0, 1.0);
         self.globals.cc[cc as usize] = v;
-        if cc == 1 {
-            self.globals.mod_wheel = v;
+        match cc {
+            1 => self.globals.mod_wheel = v,
+            64 => self.set_sustain_pedal(v >= 0.5),
+            _ => {}
         }
     }
 
     pub fn set_note_expression(&mut self, kind: NoteExpressionKind, channel: u8, note: u8, note_id: i32, value: f32) {
         for v in &mut self.voices {
-            if !v.is_active() || !Self::voice_matches(v, Some(channel), Some(note), note_id) {
+            if !v.is_active() || !Self::voice_matches(v, channel, note, note_id) {
                 continue;
             }
             let e = v.expression();
@@ -461,11 +577,13 @@ impl Synth {
             lfo.set_smoothing(p[smooth.index()]);
             lfo.set_custom_shape(self.active_shapes[i].as_ref());
 
-            let mut value = self.globals.lfo[i];
-            for _ in 0..out_samples {
-                value = lfo.next();
+            let values = &mut self.globals.lfo_chunk[i][..out_samples];
+            for v in values.iter_mut() {
+                *v = lfo.next();
             }
-            self.globals.lfo[i] = value;
+            if let Some(last) = values.last() {
+                self.globals.lfo[i] = *last;
+            }
         }
     }
 
@@ -491,12 +609,14 @@ impl Synth {
 
         for (r, row) in snap.rows().iter().enumerate() {
             let g = &self.globals;
+            // A retriggered LFO follows the note here too.
+            let lfo = |i: usize| reference.and_then(|v| v.retriggered_lfo(i)).unwrap_or(g.lfo[i]);
             let raw = match row.source {
                 s if s == ModSource::ModWheel.index() => g.mod_wheel,
                 s if s == ModSource::PitchBend.index() => g.pitch_bend,
                 s if s == ModSource::Aftertouch.index() => g.aftertouch,
-                s if s == ModSource::Lfo1.index() => g.lfo[0],
-                s if s == ModSource::Lfo2.index() => g.lfo[1],
+                s if s == ModSource::Lfo1.index() => lfo(0),
+                s if s == ModSource::Lfo2.index() => lfo(1),
                 s if s >= NUM_FIXED_SOURCES => g.cc[(s - NUM_FIXED_SOURCES + 1).min(127)],
                 s => reference.map_or(0.0, |v| v.source_value(s, g)),
             };
@@ -1210,5 +1330,405 @@ mod tests {
         // The next publish on a non-audio thread frees it.
         s.shared().set_table(0, Arc::new(Wavetable::make_factory(2)));
         assert!(weak.upgrade().is_none());
+    }
+
+    // ---- Voice start, sync, LFO and allocation regressions -----------------------
+
+    /// Largest sample difference between two renders of the same length.
+    fn max_diff(a: &Render, b: &Render) -> f32 {
+        assert_eq!(a.left.len(), b.left.len());
+        a.left.iter().zip(&b.left).chain(a.right.iter().zip(&b.right)).fold(0.0_f32, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    /// A note must not inherit the envelope and LFO values the voice slot
+    /// ended its previous note with: they bent the pitch and filter of the
+    /// first 32 samples.
+    #[test]
+    fn a_reused_voice_starts_like_a_fresh_one() {
+        let render = |warm_up: bool| {
+            let mut s = synth(48_000.0, 64);
+            s.set_param(ParamId::MasterOversampling, 0.0);
+            s.set_param(ParamId::OscAPhaseMode, PhaseMode::Reset as usize as f32);
+            s.set_param(ParamId::EnvAmpRelease, 0.02);
+            s.set_param(ParamId::EnvModAttack, 0.01);
+            s.set_param(ParamId::EnvModSustain, 1.0);
+            s.set_param(ParamId::EnvModRelease, 10.0);
+            add_row(&s, ModSource::EnvMod.index(), "oscA.semi", 0.5);
+            add_row(&s, ModSource::EnvMod.index(), "filter.cutoff", -0.5);
+            if warm_up {
+                s.note_on(0, 60, 1.0, 1);
+                render_blocks(&mut s, 40, 64);
+                s.note_off(0, 60, 1);
+                render_blocks(&mut s, 40, 64);
+                assert_eq!(s.active_voice_count(), 0);
+            } else {
+                render_blocks(&mut s, 80, 64);
+            }
+            s.note_on(0, 60, 1.0, 2);
+            render_blocks(&mut s, 10, 64)
+        };
+        let diff = max_diff(&render(false), &render(true));
+        assert!(diff < 1.0e-6, "{diff}");
+    }
+
+    /// The first note chunk runs at the note's own cutoff. Starting from the
+    /// bare parameter value swept the filter for 5 ms on every key-tracked note.
+    #[test]
+    fn the_filter_starts_at_the_tracked_cutoff() {
+        let mut s = synth(48_000.0, 32);
+        s.set_param(ParamId::FilterCutoff, 200.0);
+        s.set_param(ParamId::FilterKeyTrack, 1.0);
+        s.note_on(0, 84, 1.0, 1);
+        render_blocks(&mut s, 1, 32);
+        let cutoff = s.shared().feedback.cutoff_hz.load(RELAXED);
+        assert!((cutoff / 800.0 - 1.0).abs() < 0.01, "{cutoff}");
+    }
+
+    /// A row that lengthens a zero attack applies from the first sample.
+    #[test]
+    fn attack_modulation_works_on_a_zero_attack() {
+        let mut s = synth(48_000.0, 64);
+        s.set_param(ParamId::EnvAmpAttack, 0.0);
+        add_row(&s, ModSource::Velocity.index(), "envAmp.attack", 0.5);
+        render_blocks(&mut s, 1, 64);
+        s.note_on(0, 60, 1.0, 1);
+        let start = render_blocks(&mut s, 8, 64).peak;
+        assert!(start < 0.05, "a one second attack reached {start} after 10 ms");
+    }
+
+    /// Osc B synced to an osc A that is switched off runs free: a wrap flag
+    /// left over from A's last sample reset B on every sample.
+    #[test]
+    fn sync_to_a_switched_off_oscillator_does_not_mute_osc_b() {
+        for lead_in in 1..40 {
+            let mut s = synth(48_000.0, 64);
+            s.set_param(ParamId::OscBOn, 1.0);
+            s.set_param(ParamId::OscBSyncMode, 1.0);
+            s.set_param(ParamId::OscAOctave, 3.0);
+            s.note_on(0, 72, 1.0, 1);
+            render_blocks(&mut s, lead_in, 1);
+            s.set_param(ParamId::OscAOn, 0.0);
+            render_blocks(&mut s, 4, 64);
+            let peak = render_blocks(&mut s, 10, 64).peak;
+            assert!(peak > 0.05, "osc B is silent after {lead_in} samples of osc A: {peak}");
+        }
+    }
+
+    /// A free-running LFO reaches the voices sample by sample, like a
+    /// voice LFO. One value per 32-sample chunk was a 1.5 kHz staircase.
+    #[test]
+    fn a_free_lfo_is_as_smooth_as_a_voice_lfo() {
+        let render = |retrig: f32| {
+            let mut s = synth(48_000.0, 64);
+            s.set_param(ParamId::Lfo1Rate, 40.0);
+            s.set_param(ParamId::Lfo1Retrig, retrig);
+            add_row(&s, ModSource::Lfo1.index(), "oscA.level", 0.5);
+            s.note_on(0, 60, 1.0, 1);
+            render_blocks(&mut s, 40, 64)
+        };
+        let diff = max_diff(&render(0.0), &render(1.0));
+        assert!(diff < 1.0e-3, "{diff}");
+    }
+
+    /// Changing the oversampling while a stolen voice fades must not leave
+    /// the fade counter at the old rate, which amplified the voice up to 4x.
+    #[test]
+    fn oversampling_switch_during_a_steal_does_not_boost_the_voice() {
+        let mut s = synth(48_000.0, 32);
+        s.set_param(ParamId::MasterOversampling, 2.0);
+        s.set_param(ParamId::FilterOn, 0.0);
+        s.shared().set_table(0, Arc::new(Wavetable::make_factory(0)));
+        for i in 0..16 {
+            s.note_on(0, 60, 1.0, i);
+        }
+        let before = render_blocks(&mut s, 60, 32).peak;
+        s.note_on(0, 60, 1.0, 99);
+        s.set_param(ParamId::MasterOversampling, 0.0);
+        let after = render_blocks(&mut s, 20, 32).peak;
+        assert!(after < before * 1.1, "{before} -> {after}");
+    }
+
+    /// All-notes-off releases what is held; voices already in their release
+    /// carry on instead of starting it over.
+    #[test]
+    fn all_notes_off_does_not_restart_a_release() {
+        let mut s = synth(48_000.0, 48);
+        s.set_param(ParamId::EnvAmpRelease, 0.1);
+        s.note_on(0, 60, 1.0, 1);
+        render_blocks(&mut s, 20, 48);
+        s.note_off(0, 60, 1);
+        render_blocks(&mut s, 90, 48);
+        s.all_notes_off();
+        render_blocks(&mut s, 15, 48);
+        assert_eq!(s.active_voice_count(), 0);
+    }
+
+    /// A reset engine renders the same samples as a new one, whatever it
+    /// played before: free-running phases and delay lines start over too.
+    #[test]
+    fn a_reset_engine_repeats_bit_for_bit() {
+        let mut s = synth(48_000.0, 64);
+        s.set_param(ParamId::OscBOn, 1.0);
+        s.set_param(ParamId::OscBNoiseMode, NoiseMode::Pink as usize as f32);
+        s.set_param(ParamId::FilterType, FilterType::CombPos as usize as f32);
+        s.set_param(ParamId::FilterCutoff, 321.0);
+        for id in [ParamId::FxDistOn, ParamId::FxChorusOn, ParamId::FxDelayOn, ParamId::FxRevOn] {
+            s.set_param(id, 1.0);
+        }
+        let play = |s: &mut Synth| {
+            s.note_on(0, 55, 0.8, 1);
+            s.note_on(0, 62, 0.6, 2);
+            render_blocks(s, 33, 64)
+        };
+        let first = play(&mut s);
+        render_blocks(&mut s, 7, 61);
+        s.reset();
+        let again = play(&mut s);
+        for i in 0..first.left.len() {
+            assert_eq!(first.left[i].to_bits(), again.left[i].to_bits(), "{i}");
+        }
+    }
+
+    // ---- Voice modes, pedal and stealing ------------------------------------------
+
+    /// A steady mono-mode patch: plain sine, no filter, instant envelope.
+    fn mono_synth(mode: VoiceMode) -> Synth {
+        let mut s = synth(48_000.0, 64);
+        s.set_param(ParamId::MasterVoiceMode, mode as usize as f32);
+        s.set_param(ParamId::FilterOn, 0.0);
+        s.set_param(ParamId::EnvAmpAttack, 0.0);
+        s.set_param(ParamId::EnvAmpSustain, 1.0);
+        s.set_param(ParamId::EnvAmpRelease, 0.02);
+        s.shared().set_table(0, Arc::new(Wavetable::make_factory(0)));
+        s
+    }
+
+    /// Notes sounding now, oldest first.
+    fn sounding(s: &Synth) -> Vec<u8> {
+        let mut voices: Vec<&Voice> = s.voices.iter().filter(|v| v.is_sounding()).collect();
+        voices.sort_by_key(|v| v.start_order());
+        voices.iter().map(|v| v.note()).collect()
+    }
+
+    #[test]
+    fn mono_modes_play_the_newest_key_and_return_to_the_one_before() {
+        for mode in [VoiceMode::Mono, VoiceMode::Legato] {
+            let mut s = mono_synth(mode);
+            for note in [48, 52, 55] {
+                s.note_on(0, note, 1.0, -1);
+                render_blocks(&mut s, 4, 64);
+                assert_eq!(sounding(&s), [note], "{mode:?}");
+            }
+            s.note_off(0, 52, -1);
+            assert_eq!(sounding(&s), [55], "{mode:?}");
+            s.note_off(0, 55, -1);
+            assert_eq!(sounding(&s), [48], "{mode:?}");
+            s.note_off(0, 48, -1);
+            assert!(sounding(&s).is_empty(), "{mode:?}");
+            render_blocks(&mut s, 40, 64);
+            assert_eq!(s.active_voice_count(), 0, "{mode:?}");
+        }
+    }
+
+    /// Overlapping legato notes share one voice and its envelope; Mono starts
+    /// a new one each time.
+    #[test]
+    fn legato_does_not_restart_the_envelope() {
+        for (mode, restarts) in [(VoiceMode::Mono, true), (VoiceMode::Legato, false)] {
+            let mut s = mono_synth(mode);
+            s.set_param(ParamId::EnvAmpAttack, 0.2);
+            s.note_on(0, 48, 1.0, -1);
+            render_blocks(&mut s, 300, 64);
+            s.note_on(0, 60, 1.0, -1);
+            // Past the 10 ms fade of a stolen voice.
+            render_blocks(&mut s, 10, 64);
+            let out = render_blocks(&mut s, 10, 64);
+            assert_eq!(out.peak < 0.3, restarts, "{mode:?}: {}", out.peak);
+        }
+    }
+
+    /// Legato glides between overlapping notes only, Mono between all.
+    #[test]
+    fn legato_glides_only_between_overlapping_notes() {
+        let start_pitch = |mode: VoiceMode, overlap: bool| {
+            let mut s = mono_synth(mode);
+            s.set_param(ParamId::MasterGlide, 0.2);
+            s.note_on(0, 48, 1.0, -1);
+            render_blocks(&mut s, 20, 64);
+            if !overlap {
+                s.note_off(0, 48, -1);
+                render_blocks(&mut s, 40, 64);
+            }
+            s.note_on(0, 60, 1.0, -1);
+            render_blocks(&mut s, 1, 64);
+            let i = s.newest_sounding().unwrap();
+            s.voices[i].glide_pitch()
+        };
+        assert!(start_pitch(VoiceMode::Legato, true) < 50.0);
+        assert_eq!(start_pitch(VoiceMode::Legato, false), 60.0);
+        assert!(start_pitch(VoiceMode::Mono, true) < 50.0);
+        assert!(start_pitch(VoiceMode::Mono, false) < 50.0);
+    }
+
+    /// A mono note change fades the old voice out: no click, and no build-up
+    /// of voices in a fast run.
+    #[test]
+    fn mono_note_changes_do_not_click_or_pile_up() {
+        for mode in [VoiceMode::Mono, VoiceMode::Legato] {
+            let mut s = mono_synth(mode);
+            s.set_param(ParamId::EnvAmpAttack, 0.003);
+            let mut largest = 0.0_f32;
+            let mut last = 0.0;
+            for k in 0..60 {
+                s.note_on(0, 48 + (k * 7 % 12) as u8, 1.0, -1);
+                let out = render_blocks(&mut s, 30, 64);
+                assert!(s.active_voice_count() <= 2, "{mode:?}");
+                for &v in &out.left {
+                    largest = largest.max((v - last).abs());
+                    last = v;
+                }
+            }
+            // The highest note moves by about 0.03 per sample at full level.
+            assert!(largest < 0.08, "{mode:?}: {largest}");
+        }
+    }
+
+    #[test]
+    fn the_sustain_pedal_holds_released_notes() {
+        for mode in [VoiceMode::Poly, VoiceMode::Mono, VoiceMode::Legato] {
+            let mut s = mono_synth(mode);
+            s.set_control_change(64, 1.0);
+            s.note_on(0, 60, 1.0, -1);
+            render_blocks(&mut s, 2, 64);
+            s.note_off(0, 60, -1);
+            render_blocks(&mut s, 60, 64);
+            assert_eq!(sounding(&s), [60], "{mode:?}");
+            s.set_control_change(64, 0.0);
+            render_blocks(&mut s, 40, 64);
+            assert_eq!(s.active_voice_count(), 0, "{mode:?}");
+            // With the pedal up again, note-off releases as usual.
+            s.note_on(0, 60, 1.0, -1);
+            s.note_off(0, 60, -1);
+            render_blocks(&mut s, 40, 64);
+            assert_eq!(s.active_voice_count(), 0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_still_down_survives_the_pedal_going_up() {
+        let mut s = mono_synth(VoiceMode::Poly);
+        s.set_control_change(64, 1.0);
+        for note in [60, 64] {
+            s.note_on(0, note, 1.0, -1);
+        }
+        s.note_off(0, 60, -1);
+        // Striking a pedalled key again replaces it.
+        s.note_on(0, 60, 1.0, -1);
+        assert_eq!(sounding(&s), [64, 60]);
+        s.note_off(0, 64, -1);
+        s.set_control_change(64, 0.0);
+        assert_eq!(sounding(&s), [60]);
+        s.note_off(0, 60, -1);
+        assert!(sounding(&s).is_empty());
+    }
+
+    #[test]
+    fn reset_controllers_lifts_the_pedal_and_centres_the_wheels() {
+        let mut s = mono_synth(VoiceMode::Poly);
+        s.set_control_change(64, 1.0);
+        s.set_control_change(1, 0.7);
+        s.set_control_change(74, 0.6);
+        s.set_pitch_bend(0.5);
+        s.set_channel_pressure(0.4);
+        s.note_on(0, 60, 1.0, -1);
+        s.note_off(0, 60, -1);
+        s.reset_controllers();
+        assert!(sounding(&s).is_empty());
+        assert_eq!((s.globals.pitch_bend, s.globals.mod_wheel, s.globals.aftertouch), (0.0, 0.0, 0.0));
+        assert_eq!(s.globals.cc[74], 0.6);
+    }
+
+    #[test]
+    fn choke_cuts_a_note_without_its_release() {
+        let mut s = mono_synth(VoiceMode::Poly);
+        s.set_param(ParamId::EnvAmpRelease, 5.0);
+        s.note_on(0, 60, 1.0, 1);
+        s.note_on(0, 64, 1.0, 2);
+        render_blocks(&mut s, 10, 64);
+        s.choke(0, 60, 1);
+        // 10 ms of fade.
+        render_blocks(&mut s, 9, 64);
+        assert_eq!(s.active_voice_count(), 1);
+        assert_eq!(sounding(&s), [64]);
+    }
+
+    /// A held bass note is worth more than the tail of a released one.
+    #[test]
+    fn stealing_prefers_released_voices() {
+        let mut s = synth(48_000.0, 64);
+        s.set_param(ParamId::MasterPolyphony, 8.0);
+        s.set_param(ParamId::EnvAmpRelease, 5.0);
+        for note in 36..44 {
+            s.note_on(0, note, 1.0, -1);
+        }
+        s.note_off(0, 40, -1);
+        s.note_on(0, 72, 1.0, -1);
+        let stolen: Vec<u8> = s.voices.iter().filter(|v| v.is_stealing()).map(|v| v.note()).collect();
+        assert_eq!(stolen, [40]);
+        assert!(sounding(&s).contains(&36));
+    }
+
+    /// Turning the polyphony down takes effect with the next note, not only
+    /// once enough voices have ended by themselves.
+    #[test]
+    fn lowering_the_polyphony_drops_the_surplus() {
+        let mut s = synth(48_000.0, 64);
+        for note in 40..56 {
+            s.note_on(0, note, 1.0, -1);
+        }
+        assert_eq!(s.playing_voices(), 16);
+        s.set_param(ParamId::MasterPolyphony, 8.0);
+        s.note_on(0, 70, 1.0, -1);
+        assert_eq!(s.playing_voices(), 8);
+    }
+
+    /// The VELO knob of the MOD ENV scales its depth like the AMP ENV one.
+    #[test]
+    fn mod_envelope_velocity_scales_the_filter_sweep() {
+        let cutoff = |velocity: f32, amount: f32| {
+            let mut s = synth(48_000.0, 32);
+            s.set_param(ParamId::FilterCutoff, 200.0);
+            s.set_param(ParamId::FilterEnvAmount, 0.5);
+            s.set_param(ParamId::EnvModAttack, 0.0);
+            s.set_param(ParamId::EnvModSustain, 1.0);
+            s.set_param(ParamId::EnvModVelAmount, amount);
+            s.note_on(0, 60, velocity, 1);
+            render_blocks(&mut s, 60, 32);
+            s.shared().feedback.cutoff_hz.load(RELAXED)
+        };
+        // Four octaves at full depth, two at half.
+        assert!((cutoff(1.0, 1.0) / 3200.0 - 1.0).abs() < 0.02);
+        assert!((cutoff(0.5, 1.0) / 800.0 - 1.0).abs() < 0.02);
+        assert!((cutoff(0.5, 0.0) / 3200.0 - 1.0).abs() < 0.02);
+    }
+
+    /// An LFO set to restart with the note does so for the effects and the
+    /// master volume as well, not only inside the voice.
+    #[test]
+    fn a_retriggered_lfo_restarts_for_global_targets() {
+        let level_after = |idle_blocks: usize| {
+            let mut s = mono_synth(VoiceMode::Poly);
+            s.set_param(ParamId::OscAPhaseMode, PhaseMode::Reset as usize as f32);
+            s.set_param(ParamId::Lfo1Rate, 2.0);
+            s.set_param(ParamId::Lfo1Shape, LfoShape::SawUp as usize as f32);
+            s.set_param(ParamId::Lfo1Retrig, 1.0);
+            add_row(&s, ModSource::Lfo1.index(), "master.volume", 0.8);
+            render_blocks(&mut s, idle_blocks, 64);
+            s.note_on(0, 60, 1.0, -1);
+            render_blocks(&mut s, 40, 64);
+            render_blocks(&mut s, 10, 64).peak
+        };
+        let (a, b) = (level_after(1), level_after(150));
+        assert!((a - b).abs() < 0.02, "{a} {b}");
     }
 }

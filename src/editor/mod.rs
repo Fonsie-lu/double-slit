@@ -1030,8 +1030,6 @@ impl G<'_, '_> {
     }
 }
 
-/// Sources offered in palettes and choosers: every fixed source, the four
-/// pre-mapped CC aliases (SPEC 4.1) and the currently picked CC.
 /// Item width, row pitch and font size of a choice list. The wavetable lists
 /// are as wide as their selector on the OSC tab and set larger.
 fn choice_metrics(param: ParamId) -> (f32, f32, f32) {
@@ -1041,6 +1039,8 @@ fn choice_metrics(param: ParamId) -> (f32, f32, f32) {
     }
 }
 
+/// Sources offered in palettes and choosers: every fixed source, the four
+/// pre-mapped CC aliases (SPEC 4.1) and the currently picked CC.
 pub(crate) fn palette_sources(cc_pick: u8) -> Vec<usize> {
     use crate::dsp::mod_matrix::cc_source_index;
     let mut v: Vec<usize> = (1..NUM_FIXED_SOURCES).collect();

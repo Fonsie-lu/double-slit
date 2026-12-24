@@ -143,9 +143,10 @@ pub enum ParamId {
     MasterPolyphony,
     MasterOversampling,
     MasterGlide,
+    MasterVoiceMode,
 }
 
-pub const NUM_PARAMS: usize = ParamId::MasterGlide as usize + 1;
+pub const NUM_PARAMS: usize = ParamId::MasterVoiceMode as usize + 1;
 
 impl ParamId {
     #[inline(always)]
@@ -287,6 +288,7 @@ pub const TIME_DIVS: &[&str] = &[
     "1/1", "1/2", "1/4", "1/8", "1/16", "1/2.", "1/4.", "1/8.", "1/16.", "1/2T", "1/4T", "1/8T", "1/16T",
 ];
 pub const OVERSAMPLING: &[&str] = &["1x", "2x", "4x"];
+pub const VOICE_MODES: &[&str] = &["Poly", "Mono", "Legato"];
 
 /// Built-in wavetables plus the "Custom" choice for edited tables. Custom
 /// stays at 14, where the original list ended, because projects and patches
@@ -319,6 +321,14 @@ pub const TABLE_NAMES: &[&str] = &[
     "Digi FM",
     "Digi Crush",
     "Digi Spectra",
+    "Analog Reese",
+    "Analog Hoover",
+    "Analog Acid",
+    "Digi Yoi",
+    "Digi Neuro",
+    "Digi Reso",
+    "Digi Metal",
+    "Digi Phaser",
 ];
 
 /// The factory table a table-choice value names. Custom and anything out of
@@ -445,6 +455,26 @@ pub enum LfoRetrig {
     Free = 0,
     Voice,
     Note,
+}
+
+/// How notes share the voices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceMode {
+    Poly = 0,
+    /// One note at a time, the newest key; every note starts a new voice.
+    Mono,
+    /// One note at a time; overlapping notes only move the pitch.
+    Legato,
+}
+
+impl VoiceMode {
+    pub fn from_value(v: f32) -> Self {
+        match v.round() as i32 {
+            1 => Self::Mono,
+            2 => Self::Legato,
+            _ => Self::Poly,
+        }
+    }
 }
 
 /// Tempo divisions in the order of [`TIME_DIVS`].
@@ -668,6 +698,8 @@ fn build() -> Vec<ParamDesc> {
 
     b.env("envAmp", "Amp Env", EnvAmpAttack, 0.005, 0.6, 0.8, 0.25);
     b.env("envMod", "Mod Env", EnvModAttack, 0.01, 0.4, 0.0, 0.3);
+    // Off, unlike the amp envelope: see `state::predates_mod_env_velocity`.
+    b.set_default(EnvModVelAmount, 0.0);
 
     b.lfo("lfo1", "LFO 1", Lfo1Rate, 2.0);
     b.lfo("lfo2", "LFO 2", Lfo2Rate, 0.5);
@@ -704,6 +736,7 @@ fn build() -> Vec<ParamDesc> {
     b.add(MasterPolyphony, "master.polyphony", "Polyphony", "Master", 8.0, 16.0, 16.0, "", 9, &[], 0.0, false);
     b.choice(MasterOversampling, "master.oversampling", "Oversampling", "Master", 1.0, OVERSAMPLING);
     b.skewed(MasterGlide, "master.glide", "Glide", "Master", 0.0, 2.0, 0.0, "s", 0.2);
+    b.choice(MasterVoiceMode, "master.voiceMode", "Voice Mode", "Master", 0.0, VOICE_MODES);
 
     b.descs
 }
@@ -718,6 +751,8 @@ mod tests {
     fn table_choices_keep_their_numbers() {
         assert_eq!(TABLE_NAMES[2], "Saw");
         assert_eq!(TABLE_NAMES[13], "Digi Vowel");
+        assert_eq!(TABLE_NAMES[22], "Digi Spectra");
+        assert_eq!(TABLE_NAMES[30], "Digi Phaser");
         assert_eq!(TABLE_NAMES[CUSTOM_TABLE_CHOICE], "Custom");
         assert_eq!(CUSTOM_TABLE_CHOICE, 14);
         assert_eq!(factory_tables().count(), NUM_FACTORY_TABLES);
@@ -739,7 +774,7 @@ mod tests {
                 assert_eq!(d.choices.len(), d.steps, "{}", d.id_string);
             }
         }
-        assert_eq!(NUM_PARAMS, 103);
+        assert_eq!(NUM_PARAMS, 104);
         assert_eq!(ParamId::from_id("oscA.wtPos"), Some(ParamId::OscAWtPos));
         assert_eq!(ParamId::from_id("nope"), None);
     }

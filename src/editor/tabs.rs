@@ -1075,6 +1075,8 @@ impl G<'_, '_> {
         self.field(ParamId::MasterBendRange, x0 + 16.0 + (w - 24.0) / 2.0, y + 178.0, (w - 24.0) / 2.0, "BEND");
         self.text(cv.p(x0 + 10.0, y + 218.0), Align2::LEFT_CENTER, "OVERSAMPLING", 9.0, self.th.legend);
         self.segments(ParamId::MasterOversampling, x0 + 112.0, y + 208.0, w - 120.0, 20.0, 3, Steps::Text(&["1X", "2X", "4X"]));
+        self.text(cv.p(x0 + 10.0, y + 246.0), Align2::LEFT_CENTER, "VOICE MODE", 9.0, self.th.legend);
+        self.segments(ParamId::MasterVoiceMode, x0 + 112.0, y + 236.0, w - 120.0, 20.0, 3, Steps::Text(&["POLY", "MONO", "LEGATO"]));
 
         self.knob_panel(x0, w);
         let knobs = [(ParamId::MasterVolume, "VOLUME"), (ParamId::MasterPan, "PAN"), (ParamId::MasterTune, "TUNE"), (ParamId::MasterGlide, "GLIDE")];

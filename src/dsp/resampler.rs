@@ -46,7 +46,7 @@ impl HalfBandDecimator {
         // Cutoff at a quarter of the input rate = Nyquist of the output rate.
         let fc = 0.25_f32;
         let mut sum = 0.0;
-        for i in 0..Self::TAPS {
+        for (i, tap) in self.taps.iter_mut().enumerate() {
             let n = i as f32 - (Self::TAPS - 1) as f32 * 0.5;
             let sinc = if n.abs() < 1.0e-6 {
                 2.0 * fc
@@ -54,8 +54,8 @@ impl HalfBandDecimator {
                 (TWO_PI * fc * n).sin() / (PI * n)
             };
             let window = 0.54 - 0.46 * (TWO_PI * i as f32 / (Self::TAPS - 1) as f32).cos();
-            self.taps[i] = sinc * window;
-            sum += self.taps[i];
+            *tap = sinc * window;
+            sum += *tap;
         }
         for t in &mut self.taps {
             *t /= sum;

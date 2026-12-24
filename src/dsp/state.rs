@@ -164,6 +164,16 @@ pub fn save_patch(
     }
 }
 
+/// Whether parameters come from before the mod envelope followed velocity.
+///
+/// `envMod.velAmount` was on the panel and in every saved state from the
+/// start, at 0.5 unless somebody moved it, but the engine ignored it. It works
+/// since `master.voiceMode` was added, so a state without a voice mode has to
+/// load with the amount at 0 to sound as it did.
+pub fn predates_mod_env_velocity(has_param: impl Fn(&str) -> bool) -> bool {
+    !has_param(&ParamId::MasterVoiceMode.desc().id_string)
+}
+
 /// Parses a patch into plain values. Returns `None` on malformed JSON, so a
 /// failed parse leaves the caller's data alone.
 ///
@@ -184,6 +194,9 @@ pub fn load_patch_data(json_text: &str) -> Option<PatchData> {
     for d in descs() {
         let value = params[&d.id_string].as_f64().map_or(d.default, |v| v as f32);
         out.params[d.id.index()] = clamp_param(d.id, value);
+    }
+    if predates_mod_env_velocity(|id| !params[id].is_null()) {
+        out.params[ParamId::EnvModVelAmount.index()] = 0.0;
     }
 
     out.rows = ModMatrix::rows_from_json(&root["matrix"]);
@@ -306,6 +319,19 @@ mod tests {
         assert_eq!(loaded_info.gui.tab, 3);
         assert_eq!(loaded_info.gui.zoom, 1.5);
         assert_eq!(loaded.patch_name(), "Test Patch");
+    }
+
+    /// Patches from before the mod envelope followed velocity keep their
+    /// sound; newer ones keep their amount.
+    #[test]
+    fn old_patches_load_without_mod_env_velocity() {
+        let amount = |json: &str| load_patch_data(json).unwrap().params[ParamId::EnvModVelAmount.index()];
+        assert_eq!(amount(r#"{"schema":1,"params":{"envMod.velAmount":0.5}}"#), 0.0);
+        assert_eq!(amount(r#"{"schema":1,"params":{"envMod.velAmount":0.5,"master.voiceMode":0}}"#), 0.5);
+        let mut params = defaults();
+        params[ParamId::EnvModVelAmount.index()] = 0.7;
+        let saved = save_patch(&SynthShared::default(), Some(&params), &PatchInfo::default(), false);
+        assert!((amount(&saved) - 0.7).abs() < 1.0e-6);
     }
 
     #[test]

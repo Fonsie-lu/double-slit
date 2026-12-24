@@ -107,6 +107,16 @@ impl Lfo {
         self.current
     }
 
+    /// What the next [`Self::next`] starts from, without advancing: the
+    /// value a voice evaluates its first modulation with.
+    pub fn start_value(&mut self) -> f32 {
+        if self.smooth_amount > 0.0 {
+            self.smoother.value()
+        } else {
+            self.evaluate(self.phase)
+        }
+    }
+
     /// Current phase in cycles, [0, 1).
     pub fn phase(&self) -> f32 {
         self.phase

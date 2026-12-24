@@ -183,11 +183,19 @@ pub fn resample_cycle(input: &[f32], out_size: usize) -> Vec<f32> {
     out
 }
 
+/// Largest sample value a table may hold. Factory frames stay under 1.81; a
+/// file may be hotter, but not by orders of magnitude.
+const SAMPLE_LIMIT: f32 = 8.0;
+
+/// One frame at [`FRAME_SIZE`], safe to play: a file can contain NaN or
+/// infinities, which would circulate in the FX delay lines for good.
 fn to_frame_size(samples: &[f32]) -> Vec<f32> {
-    if samples.len() == FRAME_SIZE {
-        samples.to_vec()
+    let clean = samples.iter().map(|v| if v.is_finite() { v.clamp(-SAMPLE_LIMIT, SAMPLE_LIMIT) } else { 0.0 });
+    let clean: Vec<f32> = clean.collect();
+    if clean.len() == FRAME_SIZE {
+        clean
     } else {
-        resample_cycle(samples, FRAME_SIZE)
+        resample_cycle(&clean, FRAME_SIZE)
     }
 }
 
@@ -443,6 +451,10 @@ impl Wavetable {
         let index = factory_table_choice(factory_index);
         let morph_frames = 16;
         let morph_t = |f: usize| f as f32 / (morph_frames - 1) as f32;
+        // The position blends neighbouring frames, so a spectral peak that
+        // travels needs more of them to move instead of fading over.
+        let sweep_frames = 32;
+        let sweep_t = |f: usize| f as f32 / (sweep_frames - 1) as f32;
         let mut frames: Vec<Vec<f32>> = Vec::new();
 
         match index {
@@ -676,7 +688,7 @@ impl Wavetable {
             }
             // Digi Spectra: random spectra over a fixed fundamental, morphing
             // between five seeded keyframes (the same table on every build)
-            _ => {
+            22 => {
                 const KEYS: usize = 5;
                 const HARMONICS: usize = 128;
                 let mut rng = Rng::new(0x5EC7_2A11);
@@ -696,6 +708,154 @@ impl Wavetable {
                         HARMONICS as i32,
                         |h| lerp(keys[k][h as usize - 1], keys[k + 1][h as usize - 1], mix_amt),
                         Some(&|h| phases[h as usize - 1]),
+                    ));
+                }
+            }
+            // Analog Reese: three saws drifting apart at different speeds. After
+            // the last frame they line up again. A slow LFO on the position gives
+            // the beating of detuned oscillators at the same speed on every key.
+            23 => {
+                const FRAMES: usize = 64;
+                for f in 0..FRAMES {
+                    let turn = TWO_PI * f as f32 / FRAMES as f32;
+                    // The slower saw leads by one cycle per pass, the other lags by two.
+                    let sum = |h: i32| {
+                        let (a, b) = (turn * h as f32, -2.0 * turn * h as f32);
+                        (1.0 + 0.8 * a.cos() + 0.7 * b.cos(), 0.8 * a.sin() + 0.7 * b.sin())
+                    };
+                    frames.push(harmonic_frame(
+                        512,
+                        |h| {
+                            let (re, im) = sum(h);
+                            (re * re + im * im).sqrt() / h as f32
+                        },
+                        Some(&|h| {
+                            let (re, im) = sum(h);
+                            im.atan2(re)
+                        }),
+                    ));
+                }
+            }
+            // Analog Hoover: the rave sound of the Alpha Juno, a saw chopped by a
+            // pulse of falling width over a square one octave down
+            24 => {
+                for f in 0..sweep_frames {
+                    let width = lerp(1.0, 0.12, sweep_t(f));
+                    frames.push(time_frame(|p| {
+                        let saw = 2.0 * (2.0 * p).fract() - 1.0;
+                        let open = (4.0 * p).fract() < width;
+                        let sub = if p < 0.5 { 0.55 } else { -0.55 };
+                        sub + if open { saw } else { 0.0 }
+                    }));
+                }
+            }
+            // Analog Acid: a square through a four-pole ladder close to
+            // self-oscillation, cutoff sweeping up
+            25 => {
+                const FEEDBACK: f32 = 3.3;
+                for f in 0..sweep_frames {
+                    let cutoff = 1.5 * 40.0_f32.powf(sweep_t(f));
+                    // 1 / ((1 + jr)^4 + k)
+                    let response = |h: i32| {
+                        let r = h as f32 / cutoff;
+                        let (re, im) = (1.0 - r * r, 2.0 * r);
+                        (re * re - im * im + FEEDBACK, 2.0 * re * im)
+                    };
+                    frames.push(harmonic_frame(
+                        511,
+                        |h| {
+                            let (re, im) = response(h);
+                            if h % 2 == 1 {
+                                1.0 / (h as f32 * (re * re + im * im).sqrt())
+                            } else {
+                                0.0
+                            }
+                        },
+                        Some(&|h| {
+                            let (re, im) = response(h);
+                            -im.atan2(re)
+                        }),
+                    ));
+                }
+            }
+            // Digi Yoi: the talking bass, two formants crossing over a saw
+            26 => {
+                for f in 0..sweep_frames {
+                    let t = sweep_t(f);
+                    let low = 2.5 * 5.0_f32.powf(t);
+                    let high = 34.0 * 0.28_f32.powf(t);
+                    let peak = |h: i32, centre: f32, width: f32| {
+                        let octaves = (h as f32 / centre).log2() / width;
+                        (-octaves * octaves).exp()
+                    };
+                    frames.push(harmonic_frame(
+                        256,
+                        |h| {
+                            // The saw keeps the bass; the formants fall off slower
+                            // than it does, so they stand out more the higher they are.
+                            let formants = 1.6 * peak(h, low, 0.45) + peak(h, high, 0.3);
+                            0.7 / h as f32 + formants / (h as f32).sqrt()
+                        },
+                        Some(&|h| dispersed_phase(h, 40)),
+                    ));
+                }
+            }
+            // Digi Neuro: a sine bent by its second and third harmonic, then
+            // saturated: metallic mids over a solid fundamental
+            27 => {
+                for f in 0..sweep_frames {
+                    let index = 3.2 * sweep_t(f);
+                    frames.push(time_frame(|p| {
+                        let w = TWO_PI * p;
+                        let bent = (w + index * (2.0 * w).sin() + 0.5 * index * (3.0 * w + 1.0).sin()).sin();
+                        (2.2 * bent + 0.9 * w.sin()).tanh()
+                    }));
+                }
+            }
+            // Digi Reso: Casio's resonance wave, a sine of rising frequency
+            // under a falling ramp; it sweeps like a filter without being one
+            28 => {
+                for f in 0..sweep_frames {
+                    let ratio = 28.0_f32.powf(sweep_t(f));
+                    frames.push(time_frame(|p| (1.0 - p) * (0.5 - 0.5 * (TWO_PI * p * ratio).cos())));
+                }
+            }
+            // Digi Metal: clangorous high partials that take turns over a
+            // fundamental
+            29 => {
+                const PARTIALS: [i32; 11] = [6, 9, 13, 17, 22, 29, 37, 46, 58, 71, 89];
+                for f in 0..sweep_frames {
+                    let t = sweep_t(f);
+                    frames.push(harmonic_frame(
+                        96,
+                        |h| match PARTIALS.iter().position(|&p| p == h) {
+                            _ if h == 1 => 1.0,
+                            _ if h == 2 => 0.35 * (1.0 - t),
+                            Some(i) => {
+                                let turn = 0.5 + 0.5 * (TWO_PI * (t * (1.0 + 0.5 * i as f32) + 0.37 * i as f32)).cos();
+                                0.75 * turn * (0.35 + 0.65 * t) / (1.0 + 0.12 * i as f32)
+                            }
+                            None => 0.0,
+                        },
+                        Some(&|h| dispersed_phase(h, 96)),
+                    ));
+                }
+            }
+            // Digi Phaser: a saw with four notches climbing through it, as a
+            // phaser leaves them
+            _ => {
+                const Q: f32 = 1.1;
+                for f in 0..sweep_frames {
+                    let first = 1.4 * 9.0_f32.powf(sweep_t(f));
+                    let notch = |h: i32, centre: f32| {
+                        let r = h as f32 / centre;
+                        let open = r * r - 1.0;
+                        open.abs() / (open * open + (r / Q) * (r / Q)).sqrt()
+                    };
+                    frames.push(harmonic_frame(
+                        512,
+                        |h| (0..4).map(|k| notch(h, first * 2.6_f32.powi(k))).product::<f32>().max(0.03) / h as f32,
+                        None,
                     ));
                 }
             }
@@ -891,7 +1051,7 @@ impl Wavetable {
         let frame_size = as_int("frameSize", FRAME_SIZE as i64).max(2) as usize;
         let bytes = base64_decode_lenient(value["data"].as_str().unwrap_or(""));
         let floats = bytes.len() / 4;
-        if floats < count * frame_size {
+        if count.checked_mul(frame_size).is_none_or(|needed| floats < needed) {
             return table;
         }
         let frames: Vec<Vec<f32>> = (0..count)
@@ -1280,5 +1440,32 @@ mod tests {
         assert_eq!(shape.len(), 128);
         let peak = shape.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
         assert!((peak - 1.0).abs() < 1.0e-4);
+    }
+
+    /// NaN or infinity in a file would circulate in the FX delay lines until
+    /// the plugin is reset; loading replaces them with silence.
+    #[test]
+    fn loaded_tables_are_finite() {
+        let mut frame = vec![0.5_f32; FRAME_SIZE];
+        frame[10] = f32::NAN;
+        frame[20] = f32::INFINITY;
+        frame[30] = 1.0e30;
+        let source = Wavetable { base: frame.clone(), ..Default::default() };
+        let (from_wt, _) = Wavetable::parse_wt(&source.write_wt()).unwrap();
+        let from_wav = Wavetable::parse_wav(&source.write_wav(48_000.0)).unwrap();
+        for frames in [vec![frame], from_wt, from_wav] {
+            let mut t = Wavetable::default();
+            t.set_frames(&frames, "Bad");
+            assert!(t.base.iter().all(|v| v.abs() <= 8.0));
+            assert!(t.mip_storage.iter().all(|v| v.is_finite()));
+        }
+        assert!(Wavetable::from_json(&source.to_json()).base.iter().all(|v| v.abs() <= 8.0));
+    }
+
+    /// A patch with absurd dimensions falls back to the default table.
+    #[test]
+    fn json_with_an_overflowing_size_is_rejected() {
+        let bad = json!({ "name": "Bad", "frames": 256, "frameSize": i64::MAX, "data": "AAAAAA==" });
+        assert_eq!(Wavetable::from_json(&bad).num_frames(), 1);
     }
 }

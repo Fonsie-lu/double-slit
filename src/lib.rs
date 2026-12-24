@@ -10,6 +10,7 @@
 //! shapes) lives in [`dsp::shared::SynthShared`] and is published lock-free.
 
 use nih_plug::prelude::*;
+use nih_plug::wrapper::state::ParamValue;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ pub mod params;
 
 use dsp::params::{ParamId, CUSTOM_TABLE_CHOICE};
 use dsp::shared::SynthShared;
-use dsp::state::{apply_patch_data, load_patch_data, save_patch, PatchInfo};
+use dsp::state::{apply_patch_data, load_patch_data, predates_mod_env_velocity, save_patch, PatchInfo};
 use dsp::synth::{NoteExpressionKind, Synth};
 use dsp::wavetable::Wavetable;
 use params::{DoubleSlitParams, ExtraState};
@@ -104,10 +105,10 @@ impl DoubleSlit {
                 s.note_on(channel, note, velocity, voice_id.unwrap_or(-1))
             }
             NoteEvent::NoteOff { channel, note, voice_id, .. } => s.note_off(channel, note, voice_id.unwrap_or(-1)),
-            NoteEvent::Choke { channel, note, voice_id, .. } => {
-                s.note_off(channel, note, voice_id.unwrap_or(-1));
+            NoteEvent::Choke { channel, note, voice_id, .. } => s.choke(channel, note, voice_id.unwrap_or(-1)),
+            NoteEvent::PolyPressure { channel, note, voice_id, pressure, .. } => {
+                s.set_note_expression(NoteExpressionKind::Pressure, channel, note, voice_id.unwrap_or(-1), pressure)
             }
-            NoteEvent::PolyPressure { channel, note, pressure, .. } => s.set_poly_pressure(channel, note, pressure),
             NoteEvent::PolyVolume { channel, note, voice_id, gain, .. } => {
                 s.set_note_expression(NoteExpressionKind::Volume, channel, note, voice_id.unwrap_or(-1), gain)
             }
@@ -125,11 +126,8 @@ impl DoubleSlit {
             NoteEvent::MidiPitchBend { value, .. } => s.set_pitch_bend(value * 2.0 - 1.0),
             NoteEvent::MidiCC { cc, value, .. } => match cc {
                 120 => s.all_sound_off(),
+                121 => s.reset_controllers(),
                 123 => s.all_notes_off(),
-                1 => {
-                    s.set_mod_wheel(value);
-                    s.set_control_change(cc, value);
-                }
                 _ => s.set_control_change(cc, value),
             },
             _ => {}
@@ -158,6 +156,16 @@ impl Plugin for DoubleSlit {
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
+    }
+
+    /// Projects saved before a parameter existed do not mention it, and the
+    /// host then leaves it as it is; give them the values they were made with.
+    fn filter_state(state: &mut PluginState) {
+        if predates_mod_env_velocity(|id| state.params.contains_key(id)) {
+            let set = |state: &mut PluginState, id: ParamId, value| state.params.insert(id.desc().id_string.clone(), value);
+            set(state, ParamId::EnvModVelAmount, ParamValue::F32(0.0));
+            set(state, ParamId::MasterVoiceMode, ParamValue::I32(0));
+        }
     }
 
     fn task_executor(&mut self) -> TaskExecutor<Self> {
@@ -244,7 +252,9 @@ impl Plugin for DoubleSlit {
             let smoothed = feedback.cpu_load.load(Relaxed) * 0.9 + load * 0.1;
             feedback.cpu_load.store(smoothed, Relaxed);
         }
-        ProcessStatus::KeepAlive
+        // Free-running LFOs go on without notes, so the host keeps calling; the
+        // number is the tail it renders after the last note (SPEC 7).
+        ProcessStatus::Tail((self.synth.tail_seconds() * self.sample_rate) as u32)
     }
 }
 
@@ -271,3 +281,25 @@ impl Vst3Plugin for DoubleSlit {
 
 nih_export_clap!(DoubleSlit);
 nih_export_vst3!(DoubleSlit);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn projects_from_before_the_voice_modes_keep_their_sound() {
+        let amount = || ("envMod.velAmount".to_owned(), ParamValue::F32(0.5));
+        let state = |params| PluginState { version: "0.1.0".into(), params: BTreeMap::from_iter(params), fields: BTreeMap::new() };
+
+        let mut old = state(vec![amount()]);
+        DoubleSlit::filter_state(&mut old);
+        assert!(matches!(old.params["envMod.velAmount"], ParamValue::F32(0.0)));
+        assert!(matches!(old.params["master.voiceMode"], ParamValue::I32(0)));
+
+        let mut new = state(vec![amount(), ("master.voiceMode".to_owned(), ParamValue::I32(2))]);
+        DoubleSlit::filter_state(&mut new);
+        assert!(matches!(new.params["envMod.velAmount"], ParamValue::F32(0.5)));
+        assert!(matches!(new.params["master.voiceMode"], ParamValue::I32(2)));
+    }
+}
