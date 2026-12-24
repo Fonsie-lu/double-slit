@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::common::{fast_exp2, MATRIX_SLOTS, MAX_VOICES, RENDER_CHUNK};
-use super::fx::FxChain;
+use super::fx::{FxChain, Limiter};
 use super::held_notes::{HeldNote, HeldNotes};
 use super::lfo::Lfo;
 use super::mod_matrix::{apply_mod_curve, mod_target, mod_target_index_for_param, ModSource, Snapshot, NUM_FIXED_SOURCES};
@@ -116,12 +116,14 @@ pub struct Synth {
     held: HeldNotes,
     sustain_pedal: bool,
     master_gain: super::common::Smoother,
+    limiter: Limiter,
     meter_state: [f32; 2],
 }
 
 impl Synth {
-    /// Extra slots hold stolen voices while they fade.
-    pub const VOICE_POOL: usize = MAX_VOICES + 4;
+    /// Extra slots hold stolen voices while they fade: enough to replace a
+    /// full set at once, since a voice without a slot is cut off with a click.
+    pub const VOICE_POOL: usize = 2 * MAX_VOICES;
     /// Inner render chunk (output samples).
     pub const CHUNK: usize = RENDER_CHUNK;
 
@@ -153,6 +155,7 @@ impl Synth {
             held: HeldNotes::default(),
             sustain_pedal: false,
             master_gain: super::common::Smoother::default(),
+            limiter: Limiter::default(),
             meter_state: [0.0; 2],
         }
     }
@@ -189,6 +192,7 @@ impl Synth {
         self.shared.feedback.analyzer_wet.clear();
         self.shared.feedback.analyzer_dry.clear();
         self.master_gain.prepare(sample_rate, 0.01);
+        self.limiter.prepare(sample_rate);
 
         // Force apply_rate on the first block.
         self.factor_in_use = 0;
@@ -206,6 +210,7 @@ impl Synth {
         self.held.clear();
         self.sustain_pedal = false;
         self.master_gain.reset(self.params[ParamId::MasterVolume.index()]);
+        self.limiter.reset();
         self.fx.reset();
         for d in &mut self.decimators {
             d.reset();
@@ -701,6 +706,7 @@ impl Synth {
                 let g = self.master_gain.next(volume_target);
                 *l *= g;
                 *r *= g;
+                self.limiter.process(l, r);
                 peak_l = peak_l.max(l.abs());
                 peak_r = peak_r.max(r.abs());
             }
@@ -724,7 +730,8 @@ impl Synth {
         let mut osc_peak = [0.0_f32; 2];
         let mut newest: Option<&Voice> = None;
         for v in self.voices.iter().filter(|v| v.is_active()) {
-            active += 1;
+            // A stolen voice is on its way out and no longer counts.
+            active += !v.is_stealing() as u32;
             for (osc, f) in frame.iter_mut().enumerate() {
                 let frames = self.active_tables[osc].num_frames();
                 if frames > 1 {
@@ -1671,6 +1678,8 @@ mod tests {
         for note in 36..44 {
             s.note_on(0, note, 1.0, -1);
         }
+        // Only a voice that has been heard fades out.
+        render_blocks(&mut s, 4, 64);
         s.note_off(0, 40, -1);
         s.note_on(0, 72, 1.0, -1);
         let stolen: Vec<u8> = s.voices.iter().filter(|v| v.is_stealing()).map(|v| v.note()).collect();
@@ -1730,5 +1739,122 @@ mod tests {
         };
         let (a, b) = (level_after(1), level_after(150));
         assert!((a - b).abs() < 0.02, "{a} {b}");
+    }
+
+    // ---- Clean attacks -------------------------------------------------------------
+
+    /// Unison voices of a slot that has not played yet are not in phase: they
+    /// added up to several times the level of the note that followed.
+    #[test]
+    fn a_unison_stack_does_not_burst_on_a_fresh_voice() {
+        for unison in [4, 7, 16] {
+            let mut start = 0.0;
+            let mut body = 0.0;
+            for note in 0..12 {
+                let mut s = synth(48_000.0, 64);
+                s.set_param(ParamId::FilterOn, 0.0);
+                s.set_param(ParamId::EnvAmpAttack, 0.0);
+                s.set_param(ParamId::EnvAmpSustain, 1.0);
+                s.set_param(ParamId::OscAUniVoices, unison as f32);
+                s.set_param(ParamId::OscAUniBlend, 1.0);
+                s.set_param(ParamId::OscAUniSpread, 0.0);
+                // The same note is played by a different seed each time.
+                for _ in 0..note {
+                    s.note_on(0, 60, 1.0, -1);
+                    s.all_sound_off();
+                    s.voices.iter_mut().for_each(|v| v.reset());
+                }
+                s.note_on(0, 60, 1.0, -1);
+                let energy = |r: &Render| r.left.iter().map(|v| v * v).sum::<f32>() / r.left.len() as f32;
+                start += energy(&render_blocks(&mut s, 8, 64));
+                render_blocks(&mut s, 100, 64);
+                body += energy(&render_blocks(&mut s, 700, 64));
+            }
+            let ratio = (start / body).sqrt();
+            assert!((0.6..1.5).contains(&ratio), "{unison} voices start at {ratio:.2}x the level of the note");
+        }
+    }
+
+    /// Even an attack of 0 does not jump into the middle of a wave.
+    #[test]
+    fn an_instant_attack_does_not_step() {
+        let mut s = mono_synth(VoiceMode::Poly);
+        s.set_param(ParamId::OscAPhaseMode, PhaseMode::Reset as usize as f32);
+        s.set_param(ParamId::OscAPhase, 90.0);
+        // Low enough to still be near the top of the wave after 2 ms.
+        s.note_on(0, 24, 1.0, -1);
+        let out = render_blocks(&mut s, 10, 64);
+        let mut last = 0.0;
+        let mut step = 0.0_f32;
+        for &v in &out.left {
+            step = step.max((v - last).abs());
+            last = v;
+        }
+        assert!(step < 0.05, "{step}");
+        // It is still an instant attack: at full level within 2 ms.
+        let early = out.left[..96].iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(early > 0.9 * out.peak, "{early} of {}", out.peak);
+    }
+
+    /// A big chord over a full set of ringing voices fades all of those it
+    /// replaces. With too few spare slots some were cut off at full level.
+    #[test]
+    fn replacing_a_full_chord_does_not_cut_voices() {
+        let mut s = mono_synth(VoiceMode::Poly);
+        s.set_param(ParamId::EnvAmpAttack, 0.02);
+        s.set_param(ParamId::EnvAmpRelease, 5.0);
+        s.set_param(ParamId::MasterVolume, 0.1);
+        for note in 0..16 {
+            s.note_on(0, 40 + note, 1.0, -1);
+        }
+        let before = render_blocks(&mut s, 200, 64);
+        for note in 0..16 {
+            s.note_off(0, 40 + note, -1);
+        }
+        for note in 0..12 {
+            s.note_on(0, 41 + note, 1.0, -1);
+        }
+        let after = render_blocks(&mut s, 10, 64);
+        let mut last = *before.left.last().unwrap();
+        let mut step = 0.0_f32;
+        for &v in &after.left {
+            step = step.max((v - last).abs());
+            last = v;
+        }
+        let body = before.left.windows(2).skip(6400).fold(0.0_f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(step < 1.5 * body, "steps of {step} against {body} in the held chord");
+    }
+
+    /// Whatever is played, the output stays below full scale, where the
+    /// converter would clip it.
+    #[test]
+    fn loud_chords_stay_below_full_scale() {
+        let mut s = synth(48_000.0, 64);
+        s.set_param(ParamId::MasterVolume, 1.5);
+        s.set_param(ParamId::EnvAmpAttack, 0.0);
+        for note in [36, 43, 48, 55, 60, 64, 67, 72] {
+            s.note_on(0, note, 1.0, -1);
+        }
+        let out = render_blocks(&mut s, 200, 64);
+        assert!(out.peak <= 1.0, "{}", out.peak);
+        assert!(out.peak > 0.9, "{}", out.peak);
+    }
+
+    /// Notes of a chord that a mono mode replaces before they were heard stay
+    /// silent. Their fade-out was a 10 ms blip of wrong notes.
+    #[test]
+    fn a_chord_in_a_mono_mode_starts_as_its_last_note() {
+        for mode in [VoiceMode::Mono, VoiceMode::Legato] {
+            let render = |notes: &[u8]| {
+                let mut s = mono_synth(mode);
+                s.set_param(ParamId::OscAPhaseMode, PhaseMode::Reset as usize as f32);
+                for &note in notes {
+                    s.note_on(0, note, 1.0, -1);
+                }
+                render_blocks(&mut s, 20, 64)
+            };
+            let diff = max_diff(&render(&[60]), &render(&[48, 55, 60]));
+            assert!(diff < 1.0e-3, "{mode:?}: {diff}");
+        }
     }
 }

@@ -137,7 +137,7 @@ section with the output scope and the performance modulation sources.
 
 ```
 src/dsp/      engine: DSP + state, no nih-plug dependency
-  synth       parameter array, voice pool (16 + 4 fading), oversampling, global modulation, FX, GUI feedback
+  synth       parameter array, voice pool (16 + 16 fading), oversampling, global modulation, FX, GUI feedback
   voice       2 wavetable oscillators + sub/noise, filter, 2 envelopes, 2 LFOs, per-sample matrix
   oscillator  unison (1-16, AVX2 path), hard sync, FM/AM, noise
   wavetable   frames, FFT-built mip chain, RMS-matched factory tables, WAV/.wt import + export
@@ -187,6 +187,9 @@ builds.
 - **MOD ENV velocity** (`envMod.velAmount`) had a knob but no effect until the
   voice modes came. Projects and patches from before load with it at 0, so they
   sound as they did.
+- **Clean output:** every note fades in over 1.5 ms on top of its envelope, so
+  an attack of 0 does not click, and a limiter without latency keeps the output
+  below full scale (-0.2 dB); quieter signals pass unchanged. SPEC has neither.
 - **Patch format** is unchanged JSON, so opus-serum patches load; saved patches
   carry `"product": "double-slit"`.
 - **WT position** blends the two neighbouring frames (as Serum does) instead

@@ -202,6 +202,68 @@ impl Power {
     }
 }
 
+/// Keeps the output below full scale. A chord easily adds up to more, and the
+/// converter would clip every cycle of it. Quieter signals pass unchanged.
+///
+/// It works without look-ahead, and so without latency: the gain drops at once
+/// with the first peak that is too high, holds for longer than the lowest note
+/// needs from one peak to the next, and then recovers slowly.
+#[derive(Clone, Debug)]
+pub struct Limiter {
+    gain: f32,
+    hold: u32,
+    hold_samples: u32,
+    release_step: f32,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self { gain: 1.0, hold: 0, hold_samples: 1, release_step: 0.0 }
+    }
+}
+
+impl Limiter {
+    /// About -0.2 dBFS.
+    pub const CEILING: f32 = 0.98;
+    const HOLD_SECONDS: f32 = 0.04;
+    const RELEASE_SECONDS: f32 = 0.2;
+
+    pub fn prepare(&mut self, sample_rate: f64) {
+        self.hold_samples = (sample_rate as f32 * Self::HOLD_SECONDS) as u32;
+        self.release_step = smoothing_step(sample_rate as f32, Self::RELEASE_SECONDS);
+        self.reset();
+    }
+
+    pub fn reset(&mut self) {
+        self.gain = 1.0;
+        self.hold = 0;
+    }
+
+    /// Both channels get the same gain, so the stereo image stays put.
+    #[inline(always)]
+    pub fn process(&mut self, left: &mut f32, right: &mut f32) {
+        let peak = left.abs().max(right.abs());
+        if self.gain >= 1.0 && peak <= Self::CEILING {
+            return;
+        }
+        let needed = if peak > Self::CEILING { Self::CEILING / peak } else { 1.0 };
+        if needed <= self.gain {
+            self.gain = needed;
+            self.hold = self.hold_samples;
+        } else if self.hold > 0 {
+            self.hold -= 1;
+        } else {
+            self.gain += self.release_step * (1.0 - self.gain);
+            if self.gain > 0.9999 {
+                self.gain = 1.0;
+            }
+            self.gain = self.gain.min(needed);
+        }
+        *left *= self.gain;
+        *right *= self.gain;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FxChain {
     sr: f32,
@@ -719,5 +781,39 @@ mod tests {
         };
         let (a, b) = (level(48_000.0), level(192_000.0));
         assert!((b / a - 1.0).abs() < 0.15, "48 kHz {a}, 192 kHz {b}");
+    }
+
+    /// Runs a sine of the given level through a limiter.
+    fn limited(level: f32, seconds: f32) -> (Vec<f32>, Vec<f32>) {
+        let mut limiter = Limiter::default();
+        limiter.prepare(48_000.0);
+        let input: Vec<f32> =
+            (0..(48_000.0 * seconds) as usize).map(|i| level * (std::f32::consts::TAU * 110.0 * i as f32 / 48_000.0).sin()).collect();
+        let output = input.iter().map(|&x| {
+            let (mut l, mut r) = (x, 0.5 * x);
+            limiter.process(&mut l, &mut r);
+            assert_eq!(r, 0.5 * l);
+            l
+        });
+        let output = output.collect();
+        (input, output)
+    }
+
+    #[test]
+    fn the_limiter_leaves_quiet_signals_alone() {
+        let (input, output) = limited(Limiter::CEILING, 0.2);
+        assert_eq!(input, output);
+    }
+
+    /// Loud signals are turned down, not clipped: after the first cycle the
+    /// output is the input times a constant.
+    #[test]
+    fn the_limiter_turns_loud_signals_down_without_clipping() {
+        let (input, output) = limited(3.0, 0.5);
+        assert!(peak(&output) <= Limiter::CEILING + 1.0e-6);
+        let gain = Limiter::CEILING / 3.0;
+        for (i, (x, y)) in input.iter().zip(&output).enumerate().skip(500) {
+            assert!((x * gain - y).abs() < 0.01, "sample {i}: {y} instead of {}", x * gain);
+        }
     }
 }

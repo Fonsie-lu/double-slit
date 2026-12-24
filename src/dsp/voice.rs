@@ -18,6 +18,9 @@ use super::wavetable::Wavetable;
 
 const VIBRATO_RATE_HZ: f32 = 5.0;
 const FILTER_ENV_OCTAVES: f32 = 8.0;
+/// Every note fades in over this time on top of its envelope. A wave has to
+/// start somewhere, and with an attack of 0 it would jump there in one sample.
+const ONSET_SECONDS: f32 = 0.0015;
 const MAX_MOD_TARGETS: usize = 64;
 
 /// Engine-wide modulation sources shared by all voices (filled per block).
@@ -203,6 +206,9 @@ pub struct Voice {
     glide_coeff: f32,
     steal_fade: u32,
     steal_fade_length: u32,
+    /// Progress of the fade-in at the start of a note, 0 to 1.
+    onset: f32,
+    onset_step: f32,
 
     expr: NoteExpression,
 
@@ -256,6 +262,8 @@ impl Default for Voice {
             glide_coeff: 1.0,
             steal_fade: 0,
             steal_fade_length: 1,
+            onset: 1.0,
+            onset_step: 1.0,
             expr: NoteExpression::default(),
             sub_phase: 0.0,
             vibrato_phase: 0.0,
@@ -317,12 +325,14 @@ impl Voice {
         let progress = self.steal_fade as f32 / self.steal_fade_length as f32;
         self.steal_fade_length = ((self.sample_rate * 0.01) as u32).max(1);
         self.steal_fade = (progress * self.steal_fade_length as f32).ceil() as u32;
+        self.onset_step = 1.0 / (ONSET_SECONDS * self.sample_rate).max(1.0);
     }
 
     pub fn reset(&mut self) {
         self.active = false;
         self.releasing = false;
         self.pedal_held = false;
+        self.fresh = false;
         self.steal_fade = 0;
         self.env_amp.reset();
         self.env_mod.reset();
@@ -363,6 +373,7 @@ impl Voice {
         self.releasing = false;
         self.pedal_held = false;
         self.fresh = true;
+        self.onset = 0.0;
         self.steal_fade = 0;
         self.expr = NoteExpression::default();
 
@@ -450,8 +461,12 @@ impl Voice {
     }
 
     /// Starts the 10 ms steal fade (SPEC 12: avoids clicks with big unison stacks).
+    /// A voice nobody has heard yet, as in a chord played in a mono mode, just
+    /// goes.
     pub fn steal(&mut self) {
-        if self.active && self.steal_fade == 0 {
+        if self.fresh {
+            self.kill();
+        } else if self.active && self.steal_fade == 0 {
             self.steal_fade = self.steal_fade_length;
         }
     }
@@ -460,6 +475,7 @@ impl Voice {
         self.active = false;
         self.releasing = false;
         self.pedal_held = false;
+        self.fresh = false;
         self.steal_fade = 0;
         self.env_amp.kill();
         self.env_mod.kill();
@@ -1067,6 +1083,10 @@ impl Voice {
             }
 
             let mut gain = self.last_amp_env * vel_gain * self.expr.volume;
+            if self.onset < 1.0 {
+                self.onset = (self.onset + self.onset_step).min(1.0);
+                gain *= self.onset * self.onset * (3.0 - 2.0 * self.onset);
+            }
             let mut fade_finished = false;
             if self.steal_fade > 0 {
                 gain *= self.steal_fade as f32 / self.steal_fade_length as f32;

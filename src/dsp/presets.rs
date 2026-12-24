@@ -60,7 +60,7 @@ fn presets() -> Vec<Preset> {
             params: &[
                 (OscATable, 0.0), (OscCMode, 0.0), (OscCLevel, 0.8), (OscCPitch, -12.0),
                 (FilterType, 1.0), (FilterCutoff, 700.0), (EnvAmpDecay, 0.4), (EnvAmpSustain, 0.6),
-                (EnvAmpRelease, 0.12), (MasterPolyphony, 8.0),
+                (EnvAmpRelease, 0.12), (MasterPolyphony, 8.0), (MasterVolume, 0.55),
             ],
             rows: vec![row(S::EnvMod, FilterCutoff, 0.35)],
         },
@@ -97,7 +97,7 @@ fn presets() -> Vec<Preset> {
             name: "Formant Vox",
             params: &[
                 (OscATable, 13.0), (FilterType, 10.0), (FilterCutoff, 1000.0), (FilterRes, 0.5),
-                (FilterVowel, 0.25), (EnvAmpAttack, 0.15), (EnvAmpRelease, 0.5), (Lfo2Rate, 0.2),
+                (FilterVowel, 0.25), (EnvAmpAttack, 0.15), (EnvAmpRelease, 0.5), (Lfo2Rate, 0.2), (MasterVolume, 0.6),
             ],
             rows: vec![row(S::Lfo2, FilterVowel, 0.8), row(S::ModWheel, OscAWtPos, 1.0)],
         },
@@ -141,7 +141,7 @@ fn presets() -> Vec<Preset> {
             name: "Sync Screech",
             params: &[
                 (OscATable, 2.0), (OscBOn, 1.0), (OscBTable, 12.0), (OscBSyncMode, 1.0),
-                (OscBSyncRatio, 3.0), (OscBLevel, 0.7), (FilterCutoff, 9000.0), (EnvModDecay, 0.5),
+                (OscBSyncRatio, 3.0), (OscBLevel, 0.7), (FilterCutoff, 9000.0), (EnvModDecay, 0.5), (MasterVolume, 0.6),
             ],
             rows: vec![row(S::EnvMod, OscBWtPos, 0.9), row(S::Lfo1, OscBFine, 0.15)],
         },
@@ -248,7 +248,7 @@ fn presets() -> Vec<Preset> {
                 (OscATable, 16.0), (OscBOn, 0.0), (OscCMode, 0.0), (OscCLevel, 0.5), (OscCPitch, -12.0),
                 (FilterType, 1.0), (FilterCutoff, 3500.0), (EnvModAttack, 0.0), (EnvModDecay, 0.3),
                 (EnvModSustain, 0.0), (EnvAmpDecay, 0.4), (EnvAmpSustain, 0.7), (EnvAmpRelease, 0.12),
-                (MasterPolyphony, 8.0),
+                (MasterPolyphony, 8.0), (MasterVolume, 0.6),
             ],
             rows: vec![row(S::EnvMod, OscAWtPos, 0.8), row(S::Velocity, OscAWtPos, 0.2)],
         },
@@ -624,7 +624,7 @@ fn presets() -> Vec<Preset> {
             // One long decay per phrase: a legato note bends the ringing one.
             params: &[
                 (OscATable, 17.0), (OscAWtPos, 22.0), (OscAOctave, -1.0), (OscAPhaseMode, 2.0), (FilterType, 0.0),
-                (FilterCutoff, 1500.0), (FilterRes, 0.0), (EnvAmpAttack, 0.001), (EnvAmpDecay, 2.6),
+                (FilterCutoff, 1500.0), (FilterRes, 0.0), (EnvAmpAttack, 0.003), (EnvAmpDecay, 2.6),
                 (EnvAmpSustain, 0.0), (EnvAmpRelease, 0.18), (EnvAmpDecayCurve, 0.3), (EnvModAttack, 0.0),
                 (EnvModDecay, 0.07), (EnvModSustain, 0.0), (EnvModDecayCurve, 0.7), (MasterVoiceMode, 2.0),
                 (MasterGlide, 0.09), (FxDistOn, 1.0), (FxDistDrive, 0.3), (FxDistTone, 0.45), (FxDistMix, 0.7),
@@ -638,8 +638,8 @@ fn presets() -> Vec<Preset> {
             params: &[
                 (OscATable, 2.0), (OscAOctave, -1.0), (OscAPhaseMode, 2.0), (OscCMode, 0.0), (OscCLevel, 0.3),
                 (OscCPitch, -12.0), (FilterType, 1.0), (FilterCutoff, 170.0), (FilterRes, 0.22), (FilterDrive, 0.25),
-                (FilterEnvAmount, 0.5), (FilterKeyTrack, 0.4), (EnvModAttack, 0.0), (EnvModDecay, 0.1),
-                (EnvModSustain, 0.0), (EnvModDecayCurve, 0.5), (EnvModVelAmount, 0.3), (EnvAmpAttack, 0.001),
+                (FilterEnvAmount, 0.42), (FilterKeyTrack, 0.4), (EnvModAttack, 0.0), (EnvModDecay, 0.1),
+                (EnvModSustain, 0.0), (EnvModDecayCurve, 0.5), (EnvModVelAmount, 0.3), (EnvAmpAttack, 0.003),
                 (EnvAmpDecay, 0.2), (EnvAmpSustain, 0.35), (EnvAmpRelease, 0.025), (MasterVoiceMode, 1.0),
                 (MasterVolume, 1.2), (FxDistOn, 1.0), (FxDistDrive, 0.25), (FxDistMix, 0.6),
             ],
@@ -651,10 +651,10 @@ fn presets() -> Vec<Preset> {
                 (OscATable, 7.0), (OscAWtPos, 12.0), (OscAPhaseMode, 2.0), (OscALevel, 0.7), (OscBOn, 1.0),
                 (OscBTable, 20.0), (OscBWtPos, 38.0), (OscBOctave, 1.0), (OscBLevel, 0.0), (OscBPhaseMode, 2.0),
                 (OscCMode, 0.0), (OscCLevel, 0.4), (OscCPitch, -12.0), (FilterType, 0.0), (FilterCutoff, 5200.0),
-                (FilterRes, 0.1), (EnvAmpAttack, 0.001), (EnvAmpDecay, 0.45), (EnvAmpSustain, 0.4),
+                (FilterRes, 0.1), (EnvAmpAttack, 0.002), (EnvAmpDecay, 0.45), (EnvAmpSustain, 0.4),
                 (EnvAmpRelease, 0.07), (EnvModAttack, 0.0), (EnvModDecay, 0.09), (EnvModSustain, 0.0),
                 (EnvModDecayCurve, 0.4), (EnvModVelAmount, 0.6), (FxChorusOn, 1.0), (FxChorusMix, 0.25),
-                (FxRevOn, 1.0), (FxRevSize, 0.3), (FxRevMix, 0.1),
+                (FxRevOn, 1.0), (FxRevSize, 0.3), (FxRevMix, 0.1), (MasterVolume, 0.6),
             ],
             rows: vec![row(S::EnvMod, OscBLevel, 0.55), row(S::ModWheel, OscAWtPos, 0.7)],
         },
@@ -663,7 +663,7 @@ fn presets() -> Vec<Preset> {
             params: &[
                 (OscATable, 20.0), (OscAWtPos, 8.0), (OscAOctave, -1.0), (OscAPhaseMode, 2.0), (OscCMode, 0.0),
                 (OscCLevel, 0.4), (OscCPitch, -12.0), (FilterType, 0.0), (FilterCutoff, 4200.0), (FilterRes, 0.15),
-                (EnvAmpAttack, 0.0), (EnvAmpDecay, 0.28), (EnvAmpSustain, 0.0), (EnvAmpRelease, 0.12),
+                (EnvAmpAttack, 0.002), (EnvAmpDecay, 0.28), (EnvAmpSustain, 0.0), (EnvAmpRelease, 0.12),
                 (EnvModAttack, 0.0), (EnvModDecay, 0.11), (EnvModSustain, 0.0), (EnvModDecayCurve, 0.5),
                 (EnvModVelAmount, 0.5), (MasterVoiceMode, 1.0), (FxDistOn, 1.0), (FxDistDrive, 0.2), (FxDistMix, 0.5), (MasterVolume, 1.25),
             ],
@@ -808,7 +808,7 @@ fn presets() -> Vec<Preset> {
                 (OscBLevel, 0.2), (OscCMode, 0.0), (OscCLevel, 0.3), (OscCPitch, -12.0), (FilterType, 0.0),
                 (FilterCutoff, 4200.0), (FilterRes, 0.15), (EnvAmpAttack, 0.015), (EnvAmpSustain, 1.0),
                 (EnvAmpRelease, 0.25), (Lfo1SyncMode, 1.0), (Lfo1SyncDiv, 11.0), (Lfo1Phase, 90.0), (Lfo1Smooth, 0.02),
-                (FxChorusOn, 1.0), (FxChorusMix, 0.3), (FxRevOn, 1.0), (FxRevSize, 0.7), (FxRevMix, 0.24),
+                (FxChorusOn, 1.0), (FxChorusMix, 0.3), (FxRevOn, 1.0), (FxRevSize, 0.7), (FxRevMix, 0.24), (MasterVolume, 0.65),
             ],
             rows: vec![
                 row(S::Lfo1, OscALevel, 0.4), row(S::Lfo1, OscBLevel, 0.15), row(S::Lfo1, FilterCutoff, 0.22),

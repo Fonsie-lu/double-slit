@@ -171,6 +171,9 @@ pub struct Oscillator {
     noise_mode: NoiseMode,
     /// See [`Self::wrap_age`].
     wrap_age: Option<f32>,
+    /// All unison voices were last set to the same phase and may still be
+    /// close to it.
+    in_phase: bool,
     gains_valid: bool,
     display_frame: usize,
     pink: [f32; 3],
@@ -199,6 +202,7 @@ impl Default for Oscillator {
             sync_mode: SyncMode::Off,
             noise_mode: NoiseMode::Off,
             wrap_age: None,
+            in_phase: true,
             gains_valid: false,
             display_frame: 0,
             pink: [0.0; 3],
@@ -228,6 +232,7 @@ impl Oscillator {
         self.read_phase = [0.0; MAX_UNISON];
         self.pink = [0.0; 3];
         self.wrap_age = None;
+        self.in_phase = true;
     }
 
     pub fn set_sync_mode(&mut self, mode: SyncMode) {
@@ -320,9 +325,19 @@ impl Oscillator {
         // The phase parameter is folded straight into the accumulator so the
         // audio loop never has to add an offset per sample.
         let base = phase_degrees / 360.0 - (phase_degrees / 360.0).floor();
+        // Free oscillators would have drifted apart long ago. Starting a stack
+        // in phase adds the voices up to a burst of several times the level.
+        let spread = mode == PhaseMode::Free && self.in_phase;
+        self.in_phase = mode == PhaseMode::Reset;
         for i in 0..MAX_UNISON {
             match mode {
-                // Keep the running phase.
+                // Keep the running phase; voice 0 sets the pitch of a single
+                // oscillator and has nothing to drift from.
+                PhaseMode::Free if spread && i > 0 => {
+                    let random = self.rng.next_float();
+                    self.base_phase[i] = random;
+                    self.read_phase[i] = random;
+                }
                 PhaseMode::Free => {}
                 PhaseMode::Random => {
                     let random = self.rng.next_float();
